@@ -1,0 +1,89 @@
+{
+  "language": "vi",
+  "paths": {
+    "whisper_model_dir": "./.runtime/models",
+    "temp_dir": "./.runtime/temp",
+    "reply_file": "reply.txt",
+    "uv_cache_dir": ""
+  },
+  "stt": {
+    "model_size": "small",
+    "device": "auto",
+    "compute_type_cuda": "float16",
+    "compute_type_cpu": "int8",
+    "sample_rate": 16000,
+    "beam_size": 3,
+    "vad_filter": true,
+    "initial_prompt_vi": "Antigravity, GitHub, Windows, CapCut, Playwright, PowerShell, VS Code, Chrome, npm, pytest, uvx, windows-mcp, dừng lại, hủy, ngưng, tắt ngay.",
+    "initial_prompt_en": "Antigravity, GitHub, Windows, CapCut, Playwright, PowerShell, VS Code, Chrome, npm, pytest, uvx, windows-mcp, stop, abort, cancel."
+  },
+  "tts": {
+    "enabled": true,
+    "voice_vi": "vi-VN-HoaiMyNeural",
+    "voice_vi_alt": "vi-VN-NamMinhNeural",
+    "voice_en": "en-US-AriaNeural",
+    "rate": "+5%",
+    "volume": "+0%",
+    "watch_reply_file": true,
+    "reply_poll_interval_sec": 0.4
+  },
+  "hotkeys": {
+    "push_to_talk": "f9",
+    "emergency_stop": "f12",
+    "read_clipboard": "ctrl+alt+r"
+  },
+  "emergency_stop": {
+    "mouse_corner_failsafe": true,
+    "corner_threshold_px": 5,
+    "corner_hold_sec": 0.25,
+    "corner_poll_interval_sec": 0.025,
+    "voice_guard_default_enabled": false,
+    "voice_guard_chunk_sec": 1.4,
+    "voice_guard_rms_threshold": 0.025,
+    "send_ctrl_c_on_stop": true,
+    "beep_on_stop": true,
+    "stop_keywords": [
+      "dừng",
+      "dừng lại",
+      "dừng ngay",
+      "stop",
+      "hủy",
+      "hủy bỏ",
+      "ngưng",
+      "tắt ngay",
+      "abort",
+      "cancel"
+    ]
+  },
+  "dispatcher": {
+    "default_mode": "SAFE_PASTE",
+    "auto_send_countdown_sec": 1.2,
+    "restore_clipboard": false,
+    "strict_whitelist_in_safe_paste": false,
+    "window_whitelist": [
+      "Antigravity",
+      "WindowsTerminal",
+      "Code",
+      "pwsh",
+      "powershell",
+      "cmd"
+    ],
+    "game_blocklist": [
+      "VALORANT-Win64-Shipping",
+      "Valorant",
+      "TslGame",
+      "PUBG",
+      "RiotClientServices",
+      "League of Legends",
+      "cs2",
+      "Counter-Strike",
+      "EasyAntiCheat",
+      "BEService"
+    ]
+  },
+  "hud": {
+    "opacity": 0.92,
+    "margin_right": 24,
+    "margin_top": 24
+  }
+}

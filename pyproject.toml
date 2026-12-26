@@ -1,0 +1,76 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agy-voice-pilot"
+version = "0.1.0"
+description = "Two-way voice assistant and OS-level 3-layer emergency-stop pilot for Antigravity and Windows coding agents with windows-mcp."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [
+    { name = "agy-voice-pilot contributors" },
+]
+keywords = ["antigravity", "voice", "mcp", "windows-mcp", "whisper", "edge-tts", "emergency-stop", "automation"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Win32 (MS Windows)",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: User Interfaces",
+]
+dependencies = [
+    "av>=12.0.0,<17.0.0",
+    "edge-tts>=6.1.12",
+    "faster-whisper>=1.1.0",
+    "numpy>=1.26.0",
+    "psutil>=6.0.0",
+    "pynput>=1.7.7",
+    "sounddevice>=0.5.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.6.0",
+]
+cuda = [
+    "nvidia-cublas-cu12>=12.4.5.8",
+    "nvidia-cudnn-cu12>=9.1.0.70",
+]
+
+[project.scripts]
+agy-voice-pilot = "agy_voice_pilot.main:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agy_voice_pilot"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/agy_voice_pilot/assets/tts_phonetics.json" = "agy_voice_pilot/assets/tts_phonetics.json"
+
+[tool.uv]
+required-environments = [
+    "sys_platform == 'win32' and platform_machine == 'AMD64'",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "live: integration tests requiring network, audio/Whisper models, or a live Windows desktop",
+]
+addopts = "-ra"

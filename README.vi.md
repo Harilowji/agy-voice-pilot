@@ -1,0 +1,94 @@
+# agy-voice-pilot (Tiếng Việt)
+
+> **Hệ thống điều khiển Antigravity bằng giọng nói 2 chiều + Phanh khẩn cấp 3 lớp ở tầng OS** kết hợp tự động hóa chuột/bàn phím Windows (`windows-mcp`).
+>
+> 📖 English documentation: see [README.md](README.md)
+
+---
+
+## Điểm nổi bật
+
+- **Nhận giọng nói cục bộ (`faster-whisper`):** Tải model `small` vào thư mục cấu hình, tự ưu tiên GPU CUDA (`float16`) và fallback mượt sang CPU (`int8`) nếu thiếu DLL CUDA — không crash khi khởi động. Hỗ trợ `initial_prompt` tiếng Việt pha thuật ngữ kỹ thuật.
+- **Phản hồi 2 chiều (`edge-tts` + `tts_phonetics.json`):** Đọc báo cáo trực tiếp trong tiến trình bằng PyAV + `sounddevice` (không bật media player ngoài), chuẩn hóa phát âm thuật ngữ (`AI` -> `ây ai`, `GitHub` -> `gít hắp`, `MCP` -> `em xi pi`...), tự đọc `<temp_dir>\reply.txt` và hỗ trợ `Ctrl+Alt+R` đọc nhanh Clipboard.
+- **Phanh khẩn cấp 3 lớp (< 100ms):**
+  1. **Lớp 1 — Phím cứng toàn cục `F12`.**
+  2. **Lớp 2 — Mouse Corner Failsafe:** Hất chuột vào góc trên-trái màn hình `(x <= 5, y <= 5)` giữ liên tục `0.25s`.
+  3. **Lớp 3 — Voice Stop Intercept & Voice Guard:** Các khẩu lệnh dừng (`dừng`, `dừng lại`, `stop`, `hủy`, `ngưng`, `tắt ngay`, `abort`, `cancel`) bị chặn tuyệt đối, **không bao giờ dán vào chat** mà kích hoạt thẳng phanh khẩn cấp. Có nút bật/tắt **Voice Guard** trên HUD (mặc định TẮT khi rảnh, bật khi AI đang tự bấm GUI).
+- **Cắt cứng chuẩn xác tầng OS:** Khi kích hoạt phanh, hệ thống cắt ngay ghi âm, hủy hàng đợi gửi, ngắt tiếng TTS tức thì, dùng `psutil` tìm và `terminate()` (fallback `kill()`) **duy nhất** tiến trình `windows-mcp` — tuyệt đối KHÔNG đụng tới Antigravity, VS Code hay Terminal.
+- **HUD kính tối không cướp focus (`WS_EX_NOACTIVATE`):** Luôn nổi trên cùng, gọn nhẹ, chuyển 1 chạm giữa `SAFE_PASTE` (dán chờ kiểm tra) và `AUTO_SEND` (đếm ngược hủy `1.2s`, chỉ chạy trong whitelist).
+- **An toàn Anti-Cheat:** Chặn cứng mọi thao tác gửi phím vào các tiến trình game như `VALORANT-Win64-Shipping`, `TslGame`, `Valorant`, `PUBG` ở cả hai chế độ. Không yêu cầu quyền Administrator.
+
+---
+
+## Cài đặt nhanh (Quickstart)
+
+### 1. Cài môi trường ảo `.venv` bằng `uv`
+```powershell
+uv python install 3.12
+uv sync --python 3.12 --extra dev
+# Tùy chọn nếu muốn nạp thư viện CUDA cho GPU NVIDIA:
+# uv sync --python 3.12 --extra dev --extra cuda
+```
+
+### 2. Tùy biến đường dẫn cục bộ (không commit lên Git)
+Mặc định `config.example.json` dùng đường dẫn tương đối (`./.runtime/models`, `./.runtime/temp`). Để đặt model Whisper, file tạm và cache `uv` sang ổ đĩa khác, tạo file `config.local.json` (đã có sẵn trong `.gitignore`):
+```json
+{
+  "paths": {
+    "whisper_model_dir": "D:\\Models\\whisper",
+    "temp_dir": "D:\\Temp\\agy_voice",
+    "uv_cache_dir": "D:\\Cache\\uv"
+  }
+}
+```
+
+### 3. Bật / Tắt `windows-mcp` cho Antigravity
+```powershell
+# Kiểm tra trạng thái hiện tại
+.\scripts\toggle_mcp.ps1 -Status
+
+# Bật windows-mcp (tự sao lưu mcp_config.json.bak.<timestamp> trước khi ghi)
+.\scripts\toggle_mcp.ps1 -Enable
+
+# Tắt gọn windows-mcp khi chỉ code thuần cho tiết kiệm token
+.\scripts\toggle_mcp.ps1 -Disable
+```
+
+### 4. Khởi chạy 1 chạm
+```powershell
+.\scripts\start-voice-pilot.ps1
+```
+Dán nội dung file [prompts/antigravity_voice_rules.md](prompts/antigravity_voice_rules.md) vào phiên Antigravity để agent tuân thủ quy tắc CLI trước / GUI sau và tự ghi tóm tắt ngắn ra `<temp_dir>\reply.txt`.
+
+---
+
+## Bảng phím tắt & điều khiển
+
+| Phím tắt / Nút | Chức năng |
+| :--- | :--- |
+| **`F9`** (Giữ để nói, thả để dịch) | Push-to-Talk nhận giọng nói tiếng Việt / Anh |
+| **`F12`** | Phanh khẩn cấp: cắt mic, tắt TTS, hủy hàng đợi, chấm dứt `windows-mcp` |
+| **Hất chuột góc `(0, 0)` giữ `0.25s`** | Mouse Corner Failsafe — kích hoạt phanh khẩn cấp tức thì |
+| **`Ctrl + Alt + R`** | Đọc nhanh nội dung Clipboard hiện tại |
+| **Nút `SAFE / AUTO`** | Chuyển chế độ `SAFE_PASTE` (mặc định) và `AUTO_SEND` (`1.2s` đếm ngược hủy) |
+| **Nút `GUARD: OFF/ON`** | Bật/tắt nghe khẩu lệnh ngắt rảnh tay khi AI đang tự thao tác GUI |
+| **Nút đỏ `STOP (F12)`** | Bấm dừng khẩn cấp trực tiếp trên HUD (không cướp focus cửa sổ) |
+
+---
+
+## Kiểm thử & Phát triển
+
+```powershell
+# Kiểm tra style / lint
+uv run ruff check .
+
+# Chạy unit test chuẩn CI (không cần mạng / GPU / loa)
+uv run pytest -m "not live"
+
+# Chạy toàn bộ test bao gồm test thực tế (edge-tts, faster-whisper, HUD smoke)
+uv run pytest
+```
+
+## Giấy phép
+
+Phát hành theo giấy phép [MIT](LICENSE).

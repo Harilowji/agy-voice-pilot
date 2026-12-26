@@ -1,0 +1,143 @@
+# agy-voice-pilot
+
+[![CI](https://github.com/OWNER/agy-voice-pilot/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/agy-voice-pilot/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](pyproject.toml)
+[![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D6.svg)](#)
+
+> **Two-way voice pilot + OS-level 3-Layer Emergency Stop** for controlling **Antigravity** (and Windows CLI/IDE coding agents) alongside desktop automation (`windows-mcp`).
+>
+> 📖 Tiếng Việt: xem [README.vi.md](README.vi.md)
+
+---
+
+## Why agy-voice-pilot?
+
+Giving an AI agent mouse and keyboard control via `windows-mcp` is powerful — until an unexpected popup steals focus or the agent loops in the wrong window. **`agy-voice-pilot`** pairs fast local speech-to-text (`faster-whisper`) and neural voice feedback (`edge-tts`) with a **sub-100ms OS-level kill switch** that terminates *only* the `windows-mcp` worker process while keeping Antigravity, VS Code, and your terminals untouched.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    Mic["Microphone (Push-to-Talk F9 / Voice Guard)"] --> STT["Local STT (faster-whisper: CUDA fp16 -> CPU int8)"]
+    STT --> Intercept{"Layer 3: Voice Stop Intercept?"}
+    Intercept -- "Match (stop / dừng lại / hủy)" --> EStop["3-Layer OS Emergency Stop (<100ms)"]
+    Intercept -- "Normal Command" --> Dispatch["Safe Dispatcher (Whitelist + Game Hard-Block)"]
+    Dispatch -- "SAFE_PASTE (default)" --> Paste["Ctrl+V into Focused Chat"]
+    Dispatch -- "AUTO_SEND (1.2s countdown)" --> Send["Ctrl+V + Enter (Whitelisted Only)"]
+
+    F12["Layer 1: Global Hotkey F12"] --> EStop
+    Corner["Layer 2: Mouse Corner Failsafe (x<=5, y<=5 for 0.25s)"] --> EStop
+    HudBtn["HUD Red STOP Button"] --> EStop
+
+    EStop --> CutAudio["Abort Mic + Cancel Queue + Cut TTS"]
+    EStop --> KillMCP["psutil terminate/kill ONLY windows-mcp"]
+    EStop --> CtrlC["Optional Ctrl+C to Whitelisted Target"]
+
+    Reply["<temp_dir>/reply.txt Watcher + Ctrl+Alt+R Clipboard"] --> Phonetics["Phonetic Normalizer (tts_phonetics.json)"]
+    Phonetics --> TTS["In-Process TTS (edge-tts + PyAV + sounddevice)"]
+```
+
+---
+
+## 3-Layer OS Emergency Stop (< 100ms)
+
+| Layer | Trigger | Default State | How It Works |
+| :--- | :--- | :--- | :--- |
+| **Layer 1** | Global Hotkey **`F12`** | Always ON | Global hook works regardless of focused window (no Admin needed). |
+| **Layer 2** | **Mouse Corner Failsafe** | ON (configurable) | Slam mouse into top-left `(x <= 5, y <= 5)` and hold `0.25s`. |
+| **Layer 3** | **Voice Stop Intercept** + **Voice Guard** | Intercept ON / Guard OFF | Keywords (`stop`, `abort`, `cancel`, `dừng`, `dừng lại`, `hủy`, `ngưng`, `tắt ngay`) are **never** pasted into chat; instead they fire E-Stop. Toggle **Voice Guard** on the HUD for hands-free listening while AI controls GUI. |
+
+When triggered, `EmergencyStopController` immediately:
+1. Aborts microphone capture, cancels any pending `AUTO_SEND` countdown, and cuts in-process TTS output.
+2. Uses `psutil` to `terminate()` (fallback `kill()`) **strictly** `windows-mcp` worker processes — protected host apps (`Antigravity`, `Code`, `WindowsTerminal`, `pwsh`, `powershell`, `cmd`, `explorer`) are **never** touched.
+3. Optionally sends `Ctrl+C` if the foreground window is a whitelisted agent/terminal window.
+4. Emits a short confirmation beep and switches the floating HUD to **`STOPPED (MCP CUT)`**.
+
+---
+
+## Quickstart
+
+### 1. Prerequisites
+- Windows 10/11 (standard user — **no Administrator rights required**)
+- [`uv`](https://docs.astral.sh/uv/) (`uv` and `uvx` on `PATH`)
+
+### 2. Install dependencies into local `.venv`
+```powershell
+uv python install 3.12
+uv sync --python 3.12 --extra dev
+# Optional: enable NVIDIA CUDA runtime DLLs for faster-whisper float16
+# uv sync --python 3.12 --extra dev --extra cuda
+```
+
+### 3. Configure local paths (optional)
+`config.example.json` uses portable relative defaults (`./.runtime/models`, `./.runtime/temp`). To redirect Whisper models, temp files, or `uv` cache to another drive (e.g. `D:`), create a gitignored `config.local.json`:
+```json
+{
+  "paths": {
+    "whisper_model_dir": "D:\\Models\\whisper",
+    "temp_dir": "D:\\Temp\\agy_voice",
+    "uv_cache_dir": "D:\\Cache\\uv"
+  }
+}
+```
+Environment variables (`AGY_VOICE_LANGUAGE`, `AGY_VOICE_WHISPER_MODEL_DIR`, `AGY_VOICE_TEMP_DIR`, `AGY_VOICE_STT_DEVICE`, `AGY_VOICE_DISPATCH_MODE`, etc.) also override config values.
+
+### 4. Toggle `windows-mcp` in Antigravity
+```powershell
+.\scripts\toggle_mcp.ps1 -Status
+.\scripts\toggle_mcp.ps1 -Enable
+# Save tokens when pure coding (no GUI automation needed):
+.\scripts\toggle_mcp.ps1 -Disable
+```
+Every `-Enable` or `-Disable` automatically creates a timestamped backup (`mcp_config.json.bak.<timestamp>`), preserves all other MCP servers, writes UTF-8 (no BOM), and validates JSON.
+
+### 5. Launch Voice Pilot (1-click)
+```powershell
+.\scripts\start-voice-pilot.ps1
+```
+Paste [prompts/antigravity_voice_rules.en.md](prompts/antigravity_voice_rules.en.md) (or [prompts/antigravity_voice_rules.md](prompts/antigravity_voice_rules.md) for Vietnamese) into your Antigravity session so the agent follows CLI-first safety and writes 1–2 sentence voice summaries to `<temp_dir>\reply.txt`.
+
+---
+
+## Hotkeys & Controls
+
+| Shortcut / Control | Action |
+| :--- | :--- |
+| **`F9`** (Hold & Release) | Push-to-Talk: hold to speak, release to transcribe & dispatch |
+| **`F12`** | Emergency Stop: cut recording, TTS, queue, and terminate `windows-mcp` |
+| **Mouse `(0, 0)` hold `0.25s`** | Mouse Corner Failsafe: same OS-level Emergency Stop |
+| **`Ctrl + Alt + R`** | Read current Windows clipboard aloud via `edge-tts` |
+| **HUD `SAFE / AUTO`** | Switch between `SAFE_PASTE` (paste only) and `AUTO_SEND` (`1.2s` cancellable countdown) |
+| **HUD `GUARD: OFF/ON`** | Toggle hands-free Voice Guard during autonomous GUI runs |
+| **HUD `STOP (F12)`** | One-click Emergency Stop (uses `WS_EX_NOACTIVATE` — never steals focus) |
+
+---
+
+## Security & Anti-Cheat Safety
+
+- **No Administrator privileges:** Uses standard user-space APIs (`pynput`, `GetCursorPos`, `SendInput`, `psutil`).
+- **Hard Game Blocklist (Anti-Cheat Safe):** Synthetic keystrokes (`Ctrl+V` / `Enter`) are **hard-blocked in BOTH `SAFE_PASTE` and `AUTO_SEND`** whenever the foreground window matches protected games/anti-cheat processes (`VALORANT-Win64-Shipping`, `Valorant`, `TslGame`, `PUBG`, `RiotClientServices`, `cs2`, `EasyAntiCheat`, `BEService`).
+- **Strict `AUTO_SEND` Whitelist:** Auto-sending is restricted exclusively to `Antigravity`, `WindowsTerminal`, `Code`, `pwsh`, `powershell`, and `cmd`, and re-checks the foreground window *after* the `1.2s` countdown to defeat Alt-Tab race conditions.
+- **Zero Hardcoded Personal Paths:** Machine-specific paths live solely in gitignored `config.local.json`.
+
+---
+
+## Development & Testing
+
+```powershell
+# Lint
+uv run ruff check .
+
+# Fast CI-safe unit tests (no network, GPU, or audio hardware required)
+uv run pytest -m "not live"
+
+# Full test suite including live edge-tts, faster-whisper, and HUD smoke tests
+uv run pytest
+```
+
+## License
+
+[MIT](LICENSE)

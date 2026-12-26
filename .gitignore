@@ -1,0 +1,29 @@
+# Virtual environments & Python artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# Machine-local overrides and runtime caches
+config.local.json
+.runtime/
+
+# Backups and generated media
+*.bak
+*.bak.*
+*.wav
+*.mp3
+*.ogg
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
