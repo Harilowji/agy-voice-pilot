@@ -1,6 +1,6 @@
 # agy-voice-pilot
 
-[![CI](https://github.com/OWNER/agy-voice-pilot/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/agy-voice-pilot/actions/workflows/ci.yml)
+[![CI](https://github.com/Harilowji/agy-voice-pilot/actions/workflows/ci.yml/badge.svg)](https://github.com/Harilowji/agy-voice-pilot/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D6.svg)](#)
@@ -8,6 +8,16 @@
 > **Two-way voice pilot + OS-level 3-Layer Emergency Stop** for controlling **Antigravity** (and Windows CLI/IDE coding agents) alongside desktop automation (`windows-mcp`).
 >
 > 📖 Tiếng Việt: xem [README.vi.md](README.vi.md)
+
+---
+
+## What's New in v0.2.0
+
+- **Sentence-Chunked TTS + Code/Traceback Sanitizer:** Strips Python tracebacks, collapses fenced code blocks into a short spoken notice, replaces raw URLs, and streams chunks via a Producer–Consumer prefetch pipeline (reusing `OutputStream` across identical sample rates while preserving `<20ms` immediate abort).
+- **Live HUD Audio Meter & `Esc`-Cancellable Countdown:** 4px real-time RMS audio meter on the floating HUD plus a shrinking `1.2s` `AUTO_SEND` preview bar cancellable instantaneously via `Esc` (without intercepting `Enter`).
+- **Optional Zero-Dependency Local LLM Post-Processor + Whisper Glossary:** OpenAI-compatible LM Studio transcript cleaner/polisher (strict fail-open with timeout & runaway guards, disabled by default) paired with deduplicated Whisper `initial_prompt` domain glossaries.
+- **Hardened Hotkeys, Single-Instance Guard, Rotating Logs & Voice Macros:** Config-driven hotkeys with Win32 `GetAsyncKeyState` anti-stuck modifier checks and per-action debounce, named mutex single-instance guard, `2 MB` rotating UTF-8 log (`agy-voice-pilot.log`), and local VI/EN control intents & prompt macros (`file:` path-traversal safe).
+- **Stability Fixes:** Dual-monitor negative-coordinate failsafe guard (`0 <= x,y <= threshold`), exact `process_stem` window matching to eliminate browser-tab false positives, recursive `windows-mcp` child process termination, and mic lock/duration-cap hardening.
 
 ---
 

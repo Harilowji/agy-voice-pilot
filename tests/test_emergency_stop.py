@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import sys
+import threading
+import types
 from dataclasses import dataclass, field
+from typing import Any
 
+import numpy as np
 import psutil
+import pytest
 
 from agy_voice_pilot.config import EmergencyStopConfig
 from agy_voice_pilot.emergency_stop import (
@@ -14,6 +20,7 @@ from agy_voice_pilot.emergency_stop import (
     is_windows_mcp_process,
     terminate_windows_mcp_processes,
 )
+from agy_voice_pilot.stt_engine import AudioRecorder
 
 DEFAULT_STOP_KEYWORDS = [
     "dừng",
@@ -36,13 +43,24 @@ class FakeProcess:
     fail_terminate_wait: bool = False
     terminated: bool = False
     killed: bool = False
+    child_procs: list[FakeProcess] = field(default_factory=list)
+    terminate_log: list[int] | None = None
     info: dict[str, object] = field(init=False)
 
     def __post_init__(self) -> None:
         self.info = {"pid": self.pid, "name": self.name, "cmdline": self.cmdline}
 
+    def name_str(self) -> str:
+        return self.name
+
+    def children(self, recursive: bool = False) -> list[FakeProcess]:
+        del recursive
+        return list(self.child_procs)
+
     def terminate(self) -> None:
         self.terminated = True
+        if self.terminate_log is not None:
+            self.terminate_log.append(self.pid)
 
     def wait(self, timeout: float | None = None) -> int:
         del timeout
@@ -143,6 +161,120 @@ def test_mouse_corner_failsafe_triggers_only_after_hold_duration() -> None:
     failsafe.enabled = False
     assert failsafe.evaluate_position(0, 0, now=4.00) is False
     assert failsafe.evaluate_position(0, 0, now=5.00) is False
+
+
+def test_mouse_corner_failsafe_ignores_negative_multimonitor_coords() -> None:
+    failsafe = MouseCornerFailsafe(threshold_px=5, hold_sec=0.25, enabled=True)
+
+    # Secondary monitor positioned left/above primary has negative coords -> MUST NOT trigger
+    assert failsafe.evaluate_position(-100, 5, now=0.00) is False
+    assert failsafe.evaluate_position(-100, 5, now=0.50) is False
+    assert failsafe.evaluate_position(2, -50, now=1.00) is False
+    assert failsafe.evaluate_position(2, -50, now=1.50) is False
+
+    # Valid primary monitor top-left corner (2, 2) triggers after hold_sec
+    assert failsafe.evaluate_position(2, 2, now=2.00) is False
+    assert failsafe.evaluate_position(2, 2, now=2.26) is True
+
+
+def test_terminate_kills_recursive_children_before_parent_and_skips_protected() -> None:
+    order: list[int] = []
+    safe_host_child = FakeProcess(pid=501, name="Code.exe", cmdline=["Code.exe"], terminate_log=order)
+    mcp_worker_child = FakeProcess(
+        pid=502,
+        name="python.exe",
+        cmdline=["python.exe", "worker.py"],
+        terminate_log=order,
+    )
+    # Give children a callable .name() like real psutil.Process
+    safe_host_child.name = lambda: "Code.exe"  # type: ignore[assignment]
+    mcp_worker_child.name = lambda: "python.exe"  # type: ignore[assignment]
+
+    parent_uvx = FakeProcess(
+        pid=500,
+        name="uvx.exe",
+        cmdline=["uvx", "windows-mcp", "serve"],
+        child_procs=[safe_host_child, mcp_worker_child],
+        terminate_log=order,
+    )
+
+    killed = terminate_windows_mcp_processes(
+        process_iter_fn=lambda _attrs: [parent_uvx],
+        timeout_sec=0.02,
+        current_pid=99999,
+    )
+    assert killed == [502, 500]
+    assert order == [502, 500]
+    assert safe_host_child.terminated is False
+
+
+def test_audio_recorder_start_resets_state_on_input_stream_error_and_caps_duration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _BrokenInputStream:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+            raise RuntimeError("No audio input device")
+
+    fake_sd_broken = types.SimpleNamespace(InputStream=_BrokenInputStream)
+    monkeypatch.setitem(sys.modules, "sounddevice", fake_sd_broken)
+
+    recorder = AudioRecorder(sample_rate=16000)
+    with pytest.raises(RuntimeError, match="No audio input device"):
+        recorder.start()
+    assert recorder.is_recording is False
+
+    # Verify max_duration_sec cap, smoothed RMS on_level, and capture_chunk lock sync
+    levels: list[float] = []
+    captured_cb: dict[str, Any] = {}
+
+    class _FakeInputStream:
+        def __init__(self, **kwargs: Any) -> None:
+            captured_cb["cb"] = kwargs["callback"]
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def abort(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def __enter__(self) -> _FakeInputStream:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            del args
+
+    fake_sd_ok = types.SimpleNamespace(
+        InputStream=_FakeInputStream,
+        CallbackAbort=RuntimeError,
+        CallbackStop=RuntimeError,
+    )
+    monkeypatch.setitem(sys.modules, "sounddevice", fake_sd_ok)
+
+    capped_recorder = AudioRecorder(sample_rate=100, max_duration_sec=1.0, on_level=levels.append)
+    assert capped_recorder.start() is True
+    assert capped_recorder.is_recording is True
+
+    # capture_chunk must skip cleanly while PTT recording is active
+    guard_audio = capped_recorder.capture_chunk(0.2, threading.Event())
+    assert guard_audio.size == 0
+
+    # Feed 2.5 seconds of audio (250 samples at 100 Hz) -> capped strictly at 100 samples
+    cb = captured_cb["cb"]
+    block = np.full((50, 1), 0.1, dtype=np.float32)
+    for _ in range(5):
+        cb(block, 50, None, None)
+
+    audio = capped_recorder.stop()
+    assert audio.size == 100
+    assert any(0.0 < lv <= 1.0 for lv in levels)
+    assert levels[-1] == 0.0
 
 
 def test_terminate_kills_only_windows_mcp_and_protects_host_apps() -> None:

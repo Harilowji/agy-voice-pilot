@@ -271,7 +271,7 @@ def _normalize_match_entry(entry: str) -> str:
 
 
 def matches_window_list(window: WindowInfo, entries: list[str]) -> str | None:
-    """Return the first matching entry against process stem, process name, or window title."""
+    """Return the first matching entry by exact process stem, or multi-word title substring."""
     stem = window.process_stem
     proc_lower = (window.process_name or "").lower()
     title_lower = (window.title or "").lower()
@@ -282,7 +282,7 @@ def matches_window_list(window: WindowInfo, entries: list[str]) -> str | None:
             continue
         if stem == target or proc_lower == target or proc_lower == f"{target}.exe":
             return raw_entry
-        if target in stem or target in title_lower:
+        if " " in target and target in title_lower:
             return raw_entry
     return None
 
@@ -299,6 +299,7 @@ class SafeDispatcher:
         paste_fn: Callable[[], bool] = send_ctrl_v,
         enter_fn: Callable[[], bool] = send_enter,
         on_status: Callable[[str, str], None] | None = None,
+        on_countdown: Callable[[str, float, float], None] | None = None,
     ) -> None:
         self.config = config
         self._get_window_fn = get_window_fn
@@ -307,16 +308,23 @@ class SafeDispatcher:
         self._paste_fn = paste_fn
         self._enter_fn = enter_fn
         self._on_status = on_status
+        self._on_countdown = on_countdown
 
         default_mode = config.default_mode.upper()
         self._mode: DispatchMode = "AUTO_SEND" if default_mode == "AUTO_SEND" else "SAFE_PASTE"
         self._cancel_event = threading.Event()
+        self._countdown_active = False
         self._lock = threading.Lock()
 
     @property
     def mode(self) -> DispatchMode:
         with self._lock:
             return self._mode
+
+    @property
+    def is_countdown_active(self) -> bool:
+        with self._lock:
+            return self._countdown_active
 
     def set_mode(self, mode: DispatchMode) -> None:
         with self._lock:
@@ -391,6 +399,13 @@ class SafeDispatcher:
             except Exception:
                 logger.exception("Dispatcher status callback failed")
 
+    def _emit_countdown(self, preview: str, remaining: float, total: float) -> None:
+        if self._on_countdown is not None:
+            try:
+                self._on_countdown(preview, remaining, total)
+            except Exception:
+                logger.exception("Dispatcher countdown callback failed")
+
     def dispatch(self, text: str) -> DispatchResult:
         """Paste or auto-send `text` into the focused window after safety checks."""
         cleaned = text.strip()
@@ -407,15 +422,33 @@ class SafeDispatcher:
 
         if decision.mode == "AUTO_SEND":
             countdown = max(0.0, float(self.config.auto_send_countdown_sec))
-            deadline = time.monotonic() + countdown
-            while True:
-                if self._cancel_event.is_set():
-                    return DispatchResult(status="CANCELLED", reason="EMERGENCY_CANCELLED", window=window)
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                self._emit_status("THINKING", f"AUTO_SEND in {remaining:.1f}s (F12 to cancel)")
-                time.sleep(min(0.05, remaining))
+            if countdown > 0:
+                with self._lock:
+                    self._countdown_active = True
+                try:
+                    self._emit_status("THINKING", "")
+                    deadline = time.monotonic() + countdown
+                    while True:
+                        if self._cancel_event.is_set():
+                            return DispatchResult(
+                                status="CANCELLED",
+                                reason="EMERGENCY_CANCELLED",
+                                window=window,
+                            )
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self._emit_countdown(cleaned, remaining, countdown)
+                        if self._cancel_event.wait(timeout=min(0.05, remaining)):
+                            return DispatchResult(
+                                status="CANCELLED",
+                                reason="EMERGENCY_CANCELLED",
+                                window=window,
+                            )
+                finally:
+                    with self._lock:
+                        self._countdown_active = False
+                    self._emit_countdown("", 0.0, countdown)
 
             # Re-verify foreground window after countdown to prevent Alt-Tab race conditions
             window = self._get_window_fn()

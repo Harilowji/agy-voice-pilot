@@ -80,6 +80,14 @@ class VoicePilotHUD:
         self._detail_label: tk.Label | None = None
         self._mode_btn: tk.Button | None = None
         self._guard_btn: tk.Button | None = None
+        self._meter_canvas: tk.Canvas | None = None
+        self._meter_bar_id: int | None = None
+        self._meter_level: float = 0.0
+        self._meter_color: str = "#22C55E"
+        self._countdown_preview: str = ""
+        self._countdown_remaining: float = 0.0
+        self._countdown_total: float = 0.0
+        self._countdown_active: bool = False
         self._drag_origin: tuple[int, int] = (0, 0)
         self._closed = False
 
@@ -94,6 +102,30 @@ class VoicePilotHUD:
     def set_voice_guard_label(self, enabled: bool) -> None:
         """Thread-safe Voice Guard toggle label update."""
         self._queue.put(("guard", enabled))
+
+    def set_audio_level(self, level: float) -> None:
+        """Thread-safe live mic level update (stored directly without queueing)."""
+        clamped = max(0.0, min(1.0, float(level)))
+        self._meter_level = clamped
+        self._meter_color = "#F59E0B" if clamped > 0.9 else "#22C55E"
+
+    def set_countdown(self, preview: str, remaining: float, total: float) -> None:
+        """Thread-safe AUTO_SEND countdown progress & preview update."""
+        rem = float(remaining)
+        tot = float(total)
+        if rem > 0.0 and tot > 0.0:
+            self._meter_level = max(0.0, min(1.0, rem / tot))
+            self._meter_color = "#F59E0B"
+            self._countdown_preview = preview
+            self._countdown_remaining = rem
+            self._countdown_total = tot
+            self._countdown_active = True
+        else:
+            self._meter_level = 0.0
+            self._countdown_preview = ""
+            self._countdown_remaining = 0.0
+            self._countdown_total = 0.0
+            self._countdown_active = False
 
     def request_close(self) -> None:
         """Thread-safe close request."""
@@ -192,6 +224,16 @@ class VoicePilotHUD:
         )
         stop_btn.pack(side="left")
 
+        meter_canvas = tk.Canvas(
+            container,
+            height=4,
+            bg=_BG_BTN,
+            highlightthickness=0,
+            bd=0,
+        )
+        meter_canvas.pack(fill="x", pady=(6, 0))
+        meter_bar_id = meter_canvas.create_rectangle(0, 0, 0, 4, fill="#22C55E", outline="")
+
         detail_label = tk.Label(
             container,
             text="F9: Push-to-Talk | F12 / Corner: Cut MCP | Ctrl+Alt+R: Read",
@@ -202,8 +244,8 @@ class VoicePilotHUD:
         )
         detail_label.pack(fill="x", pady=(4, 0))
 
-        # Bind dragging on status/detail labels
-        for drag_widget in (container, top_row, dot_canvas, status_label, detail_label):
+        # Bind dragging on status/meter/detail labels
+        for drag_widget in (container, top_row, dot_canvas, status_label, meter_canvas, detail_label):
             drag_widget.bind("<ButtonPress-1>", self._start_drag)
             drag_widget.bind("<B1-Motion>", self._do_drag)
 
@@ -223,6 +265,8 @@ class VoicePilotHUD:
         self._detail_label = detail_label
         self._mode_btn = mode_btn
         self._guard_btn = guard_btn
+        self._meter_canvas = meter_canvas
+        self._meter_bar_id = meter_bar_id
         return root
 
     @staticmethod
@@ -308,6 +352,20 @@ class VoicePilotHUD:
                     return
         except queue.Empty:
             pass
+
+        if self._meter_canvas is not None and self._meter_bar_id is not None:
+            bar_w = max(1, int(self._meter_canvas.winfo_width()))
+            fill_w = int(round(bar_w * max(0.0, min(1.0, self._meter_level))))
+            self._meter_canvas.coords(self._meter_bar_id, 0, 0, fill_w, 4)
+            self._meter_canvas.itemconfig(self._meter_bar_id, fill=self._meter_color)
+
+        if self._countdown_active and self._detail_label is not None:
+            preview = self._countdown_preview
+            truncated = f"{preview[:48]}..." if len(preview) > 51 else preview
+            self._detail_label.config(
+                text=f"[Esc hủy {self._countdown_remaining:.1f}s] {truncated}"
+            )
+
         if not self._closed and self._root is not None:
             self._root.after(40, self._drain_queue)
 

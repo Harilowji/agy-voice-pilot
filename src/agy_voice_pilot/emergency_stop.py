@@ -201,9 +201,10 @@ def terminate_windows_mcp_processes(
     timeout_sec: float = 0.04,
     current_pid: int | None = None,
 ) -> list[int]:
-    """Terminate (with kill fallback) ONLY running windows-mcp processes."""
+    """Terminate (with kill fallback) ONLY running windows-mcp processes and their children."""
     iterator_fn = process_iter_fn or psutil.process_iter
-    targets: list[Any] = []
+    my_pid = os.getpid() if current_pid is None else current_pid
+    matched_parents: list[Any] = []
 
     for proc in iterator_fn(["pid", "name", "cmdline"]):
         try:
@@ -219,16 +220,48 @@ def terminate_windows_mcp_processes(
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, ValueError):
             continue
 
-        if is_windows_mcp_process(pid=pid, name=name, cmdline=cmdline, current_pid=current_pid):
-            targets.append(proc)
+        if is_windows_mcp_process(pid=pid, name=name, cmdline=cmdline, current_pid=my_pid):
+            matched_parents.append(proc)
 
-    if not targets:
+    if not matched_parents:
         return []
+
+    # Collect recursive children BEFORE their parents, skipping protected host processes
+    ordered_targets: list[Any] = []
+    seen_pids: set[int] = set()
+
+    for parent in matched_parents:
+        children_fn = getattr(parent, "children", None)
+        if callable(children_fn):
+            try:
+                children = list(children_fn(recursive=True))
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                children = []
+            for child in reversed(children):
+                try:
+                    c_pid = int(child.pid)
+                    c_name = child.name()
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, ValueError):
+                    continue
+                if c_pid == my_pid or c_pid in seen_pids:
+                    continue
+                if _stem_lower(c_name) in PROTECTED_PROCESS_NAMES:
+                    continue
+                seen_pids.add(c_pid)
+                ordered_targets.append(child)
+
+        try:
+            p_pid = int(parent.pid)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError):
+            continue
+        if p_pid not in seen_pids and p_pid != my_pid:
+            seen_pids.add(p_pid)
+            ordered_targets.append(parent)
 
     terminated_pids: list[int] = []
     alive: list[Any] = []
 
-    for proc in targets:
+    for proc in ordered_targets:
         try:
             pid = int(proc.pid)
             proc.terminate()
@@ -291,7 +324,7 @@ def play_emergency_beep_async() -> None:
 
 
 class MouseCornerFailsafe:
-    """Detects holding the cursor inside top-left corner (x <= threshold, y <= threshold)."""
+    """Detects holding cursor inside primary top-left corner (0 <= x <= threshold, 0 <= y <= threshold)."""
 
     def __init__(
         self,
@@ -324,7 +357,7 @@ class MouseCornerFailsafe:
             return False
 
         timestamp = self._clock_fn() if now is None else now
-        in_corner = (x <= self.threshold_px) and (y <= self.threshold_px)
+        in_corner = (0 <= x <= self.threshold_px) and (0 <= y <= self.threshold_px)
 
         if not in_corner:
             self._entered_at = None

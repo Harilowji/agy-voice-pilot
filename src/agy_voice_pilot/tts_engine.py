@@ -7,11 +7,13 @@ import hashlib
 import io
 import json
 import logging
+import queue
 import re
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import av
 import edge_tts
@@ -22,6 +24,149 @@ from .config import AppConfig
 logger = logging.getLogger(__name__)
 
 DEFAULT_PHONETICS_PATH = Path(__file__).resolve().parent / "assets" / "tts_phonetics.json"
+
+_FENCED_CODE_RE = re.compile(r"```[^\r\n]*\r?\n?[\s\S]*?(?:```|\Z)")
+_TRACEBACK_RE = re.compile(
+    r"(?m)^Traceback \(most recent call last\):\r?\n"
+    r"(?:[ \t]+[^\r\n]*(?:\r?\n|\Z))*"
+    r"(?:[A-Za-z_][\w.]*(?::[^\r\n]*)?(?:\r?\n|\Z))?"
+)
+_URL_RE = re.compile(r"https?://\S+")
+_CODE_TOKEN = "__AGY_CODE_BLOCK__"
+_CONSECUTIVE_CODE_RE = re.compile(rf"(?:{_CODE_TOKEN}\s*)+")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+")
+_CLAUSE_SPLIT_RE = re.compile(r"(?<=[,;:])\s+")
+
+
+def sanitize_for_speech(text: str, language: str = "vi") -> str:
+    """Sanitize raw agent replies (tracebacks, code blocks, URLs) into natural speech text."""
+    if not text or not text.strip():
+        return ""
+
+    is_en = language.lower().startswith("en")
+    code_notice = "code block shown on screen" if is_en else "đã có đoạn mã trên màn hình"
+    url_notice = "link" if is_en else "đường dẫn"
+
+    cleaned = _TRACEBACK_RE.sub("\n", text)
+    cleaned = _FENCED_CODE_RE.sub(f"\n{_CODE_TOKEN}\n", cleaned)
+    cleaned = _CONSECUTIVE_CODE_RE.sub(f" {code_notice}. ", cleaned)
+
+    def _replace_url(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        trailing = ""
+        while raw and raw[-1] in ".,!?;:)":
+            trailing = raw[-1] + trailing
+            raw = raw[:-1]
+        return f"{url_notice}{trailing}"
+
+    cleaned = _URL_RE.sub(_replace_url, cleaned)
+    # Normalize spaces per line while preserving paragraph/line breaks for chunking
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in cleaned.splitlines()]
+    lines = [line for line in lines if line]
+    return "\n".join(lines).strip()
+
+
+def _split_long_segment(segment: str, limit: int) -> list[str]:
+    """Split a segment exceeding `limit` on clause boundaries [,;:] or word boundaries."""
+    segment = segment.strip()
+    if not segment:
+        return []
+    if len(segment) <= limit:
+        return [segment]
+
+    pieces: list[str] = []
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(segment) if c.strip()]
+    current = ""
+    for clause in clauses:
+        if len(clause) > limit:
+            if current:
+                pieces.append(current)
+                current = ""
+            # Hard-split overlong clause on whitespace without dropping words
+            words = clause.split()
+            word_buf = ""
+            for word in words:
+                candidate = f"{word_buf} {word}".strip() if word_buf else word
+                if len(candidate) <= limit or not word_buf:
+                    word_buf = candidate
+                else:
+                    pieces.append(word_buf)
+                    word_buf = word
+            if word_buf:
+                pieces.append(word_buf)
+            continue
+
+        candidate = f"{current} {clause}".strip() if current else clause
+        if len(candidate) <= limit:
+            current = candidate
+        else:
+            if current:
+                pieces.append(current)
+            current = clause
+
+    if current:
+        pieces.append(current)
+    return pieces
+
+
+def split_speech_chunks(
+    text: str,
+    first_chunk_max: int = 120,
+    max_chars: int = 220,
+    min_merge_chars: int = 35,
+) -> list[str]:
+    """Split text into natural chunks with a short first chunk for fast time-to-first-audio."""
+    if not text or not text.strip():
+        return []
+
+    first_limit = max(20, int(first_chunk_max))
+    rest_limit = max(first_limit, int(max_chars))
+    min_merge = max(0, int(min_merge_chars))
+
+    raw_units: list[str] = []
+    for line in re.split(r"\r?\n+", text.strip()):
+        line = line.strip()
+        if not line:
+            continue
+        for sent in _SENTENCE_SPLIT_RE.split(line):
+            sent = sent.strip()
+            if sent:
+                raw_units.append(sent)
+
+    if not raw_units:
+        return []
+
+    chunks: list[str] = []
+    pending_units = list(raw_units)
+
+    while pending_units:
+        unit = pending_units.pop(0)
+        limit = first_limit if not chunks else rest_limit
+
+        if len(unit) > limit:
+            sub_parts = _split_long_segment(unit, limit)
+            if len(sub_parts) > 1:
+                # Re-insert remainder so subsequent chunks get rest_limit
+                for rem in reversed(sub_parts[1:]):
+                    pending_units.insert(0, rem)
+            unit = sub_parts[0]
+
+        if not chunks:
+            chunks.append(unit)
+            continue
+
+        prev_limit = first_limit if len(chunks) == 1 else rest_limit
+        prev = chunks[-1]
+        combined = f"{prev} {unit}"
+        should_merge = (len(prev) < min_merge or len(unit) < min_merge) and len(
+            combined
+        ) <= prev_limit
+        if should_merge:
+            chunks[-1] = combined
+        else:
+            chunks.append(unit)
+
+    return chunks
 
 
 class PhoneticNormalizer:
@@ -55,15 +200,17 @@ class PhoneticNormalizer:
 
         # Replace markdown links [label](url) with label
         cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
-        # Strip inline markdown formatting markers
+        # Strip inline markdown formatting markers while preserving newlines
         cleaned = re.sub(r"[`*_~#>]+", " ", cleaned)
-        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        lines = [re.sub(r"[ \t]+", " ", line).strip() for line in cleaned.splitlines()]
+        cleaned = "\n".join(line for line in lines if line)
 
         lang_key = "en" if language.lower().startswith("en") else "vi"
         for pattern, replacement in self._compiled.get(lang_key, ()):
             cleaned = pattern.sub(replacement, cleaned)
 
-        return re.sub(r"\s+", " ", cleaned).strip()
+        final_lines = [re.sub(r"[ \t]+", " ", line).strip() for line in cleaned.splitlines()]
+        return "\n".join(line for line in final_lines if line).strip()
 
 
 def decode_mp3_bytes_to_pcm(mp3_bytes: bytes) -> tuple[np.ndarray, int]:
@@ -185,7 +332,8 @@ class TTSEngine:
                 logger.exception("on_speaking_change callback failed")
 
     def normalize_text(self, text: str) -> str:
-        return self.normalizer.normalize(text, language=self.config.language)
+        sanitized = sanitize_for_speech(text, language=self.config.language)
+        return self.normalizer.normalize(sanitized, language=self.config.language)
 
     def _fallback_voices(self, chosen_voice: str) -> tuple[str, ...]:
         alts: list[str] = []
@@ -221,6 +369,32 @@ class TTSEngine:
         output_path.write_bytes(mp3_bytes)
         return output_path
 
+    def _write_pcm_to_stream(
+        self,
+        stream: Any,
+        pcm: np.ndarray,
+        block_size: int,
+        my_generation: int,
+    ) -> bool:
+        """Write PCM blocks to an open OutputStream; returns False if aborted early."""
+        offset = 0
+        total = pcm.shape[0]
+        while offset < total:
+            if self._stop_event.is_set() or my_generation != self._generation:
+                try:
+                    stream.abort()
+                except Exception:
+                    pass
+                return False
+            chunk = pcm[offset : offset + block_size]
+            if chunk.shape[0] < block_size:
+                padded = np.zeros(block_size, dtype=np.float32)
+                padded[: chunk.shape[0]] = chunk
+                chunk = padded
+            stream.write(chunk.reshape(-1, 1))
+            offset += block_size
+        return True
+
     def _play_pcm_interruptible(
         self,
         pcm: np.ndarray,
@@ -241,22 +415,7 @@ class TTSEngine:
                 dtype="float32",
                 blocksize=block_size,
             ) as stream:
-                offset = 0
-                total = pcm.shape[0]
-                while offset < total:
-                    if self._stop_event.is_set() or my_generation != self._generation:
-                        try:
-                            stream.abort()
-                        except Exception:
-                            pass
-                        break
-                    chunk = pcm[offset : offset + block_size]
-                    if chunk.shape[0] < block_size:
-                        padded = np.zeros(block_size, dtype=np.float32)
-                        padded[: chunk.shape[0]] = chunk
-                        chunk = padded
-                    stream.write(chunk.reshape(-1, 1))
-                    offset += block_size
+                self._write_pcm_to_stream(stream, pcm, block_size, my_generation)
         finally:
             self._set_speaking(False)
 
@@ -266,12 +425,13 @@ class TTSEngine:
         voice: str | None = None,
         blocking: bool = False,
     ) -> bool:
-        """Speak text directly in-process via edge-tts + PyAV + sounddevice."""
+        """Speak text directly in-process via sentence-chunked Producer-Consumer pipeline."""
         if not self.config.tts.enabled:
             return False
 
         spoken_text = self.normalize_text(text)
-        if not spoken_text:
+        chunks = split_speech_chunks(spoken_text)
+        if not chunks:
             return False
 
         # Cancel any currently playing utterance first
@@ -283,31 +443,143 @@ class TTSEngine:
             my_gen = self._generation
 
         chosen_voice = voice or self.config.active_voice
+        fallback_voices = self._fallback_voices(chosen_voice)
+        pcm_queue: queue.Queue[tuple[np.ndarray, int] | None] = queue.Queue(maxsize=2)
+        prefetch_slots = threading.Semaphore(2)
 
-        def _worker() -> None:
+        def _is_cancelled() -> bool:
+            return self._stop_event.is_set() or my_gen != self._generation
+
+        def _put_with_cancel(item: tuple[np.ndarray, int] | None) -> bool:
+            while True:
+                if item is not None and _is_cancelled():
+                    return False
+                try:
+                    pcm_queue.put(item, timeout=0.05)
+                    return True
+                except queue.Full:
+                    if _is_cancelled():
+                        if item is None:
+                            try:
+                                pcm_queue.get_nowait()
+                            except queue.Empty:
+                                pass
+                        else:
+                            return False
+
+        def _producer() -> None:
+            loop = asyncio.new_event_loop()
             try:
-                mp3_bytes = asyncio.run(
-                    synthesize_edge_tts_bytes(
-                        text=spoken_text,
-                        voice=chosen_voice,
-                        rate=self.config.tts.rate,
-                        volume=self.config.tts.volume,
-                        fallback_voices=self._fallback_voices(chosen_voice),
-                    )
-                )
-                if self._stop_event.is_set() or my_gen != self._generation:
-                    return
-                pcm, sample_rate = decode_mp3_bytes_to_pcm(mp3_bytes)
-                self._play_pcm_interruptible(pcm, sample_rate, my_gen)
+                for chunk_text in chunks:
+                    # Acquire a prefetch slot before synthesizing (max 2 chunks ahead)
+                    acquired = False
+                    while not acquired:
+                        if _is_cancelled():
+                            return
+                        acquired = prefetch_slots.acquire(timeout=0.05)
+
+                    if _is_cancelled():
+                        prefetch_slots.release()
+                        return
+
+                    try:
+                        mp3_bytes = loop.run_until_complete(
+                            synthesize_edge_tts_bytes(
+                                text=chunk_text,
+                                voice=chosen_voice,
+                                rate=self.config.tts.rate,
+                                volume=self.config.tts.volume,
+                                fallback_voices=fallback_voices,
+                            )
+                        )
+                        if _is_cancelled():
+                            prefetch_slots.release()
+                            return
+                        pcm, sample_rate = decode_mp3_bytes_to_pcm(mp3_bytes)
+                    except Exception as exc:
+                        prefetch_slots.release()
+                        logger.warning("TTS chunk synthesis failed: %s", exc)
+                        continue
+
+                    if not _put_with_cancel((pcm, sample_rate)):
+                        prefetch_slots.release()
+                        return
+            finally:
+                _put_with_cancel(None)
+                loop.close()
+
+        def _consumer() -> None:
+            import sounddevice as sd
+
+            producer_thread = threading.Thread(
+                target=_producer,
+                name="agy-tts-producer",
+                daemon=True,
+            )
+            producer_thread.start()
+
+            stream: Any = None
+            stream_rate: int | None = None
+            stream_block_size = 1024
+            try:
+                while True:
+                    if _is_cancelled():
+                        break
+                    try:
+                        item = pcm_queue.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
+
+                    if item is None:
+                        break
+
+                    pcm, sample_rate = item
+                    prefetch_slots.release()
+
+                    if pcm.size == 0 or _is_cancelled():
+                        continue
+
+                    # Reuse open OutputStream across consecutive chunks with identical sample_rate
+                    if stream is None or stream_rate != sample_rate:
+                        if stream is not None:
+                            try:
+                                stream.stop()
+                                stream.close()
+                            except Exception:
+                                pass
+                        stream_rate = sample_rate
+                        stream_block_size = max(512, int(sample_rate * 0.04))
+                        stream = sd.OutputStream(
+                            samplerate=sample_rate,
+                            channels=1,
+                            dtype="float32",
+                            blocksize=stream_block_size,
+                        )
+                        stream.start()
+                        self._set_speaking(True)
+
+                    if not self._write_pcm_to_stream(stream, pcm, stream_block_size, my_gen):
+                        break
             except Exception as exc:
                 logger.warning("TTS playback failed: %s", exc)
+            finally:
+                if stream is not None:
+                    try:
+                        if _is_cancelled():
+                            stream.abort()
+                        else:
+                            stream.stop()
+                        stream.close()
+                    except Exception:
+                        pass
                 self._set_speaking(False)
+                producer_thread.join(timeout=0.5)
 
         if blocking:
-            _worker()
+            _consumer()
             return True
 
-        thread = threading.Thread(target=_worker, name="agy-tts-playback", daemon=True)
+        thread = threading.Thread(target=_consumer, name="agy-tts-playback", daemon=True)
         with self._lock:
             self._playback_thread = thread
         thread.start()

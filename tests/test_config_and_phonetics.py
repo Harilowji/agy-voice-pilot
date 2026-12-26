@@ -7,7 +7,12 @@ import time
 from pathlib import Path
 
 from agy_voice_pilot.config import load_config
-from agy_voice_pilot.tts_engine import PhoneticNormalizer, ReplyFileWatcher
+from agy_voice_pilot.tts_engine import (
+    PhoneticNormalizer,
+    ReplyFileWatcher,
+    sanitize_for_speech,
+    split_speech_chunks,
+)
 
 
 def test_config_merges_example_local_and_env(repo_root: Path, tmp_path: Path) -> None:
@@ -102,3 +107,56 @@ def test_reply_file_watcher_detects_new_and_updated_content(tmp_path: Path) -> N
     time.sleep(0.02)
     reply_path.write_text("Đã bật windows-mcp thành công.", encoding="utf-8")
     assert watcher.poll_once() == "Đã bật windows-mcp thành công."
+
+
+def test_sanitize_for_speech_vi_and_en() -> None:
+    raw_vi = (
+        "Mình đã sửa lỗi xong.\n"
+        "Traceback (most recent call last):\n"
+        '  File "app.py", line 10, in main\n'
+        "    run()\n"
+        "ValueError: invalid token\n\n"
+        "```python\nprint('hello')\n```\n\n"
+        "```bash\npytest -q\n```\n"
+        "Xem thêm tại https://github.com/example/repo để kiểm tra."
+    )
+    sanitized_vi = sanitize_for_speech(raw_vi, language="vi")
+    assert "Traceback" not in sanitized_vi
+    assert "ValueError" not in sanitized_vi
+    assert "print('hello')" not in sanitized_vi
+    assert "pytest -q" not in sanitized_vi
+    assert sanitized_vi.count("đã có đoạn mã trên màn hình") == 1
+    assert "https://" not in sanitized_vi
+    assert "đường dẫn" in sanitized_vi
+    assert "Mình đã sửa lỗi xong." in sanitized_vi
+
+    raw_en = (
+        "Build finished.\n"
+        "```ts\nconst x = 1;\n```\n"
+        "```\necho done\n```\n"
+        "Open https://example.com/docs."
+    )
+    sanitized_en = sanitize_for_speech(raw_en, language="en")
+    assert sanitized_en.count("code block shown on screen") == 1
+    assert "https://" not in sanitized_en
+    assert "link." in sanitized_en
+
+
+def test_split_speech_chunks_fast_first_chunk_clause_splitting_and_no_dropped_text() -> None:
+    text = (
+        "Chào bạn. Đây là câu mở đầu vừa đủ dài để thử nghiệm tốc độ phát âm thanh đầu tiên "
+        "trong hệ thống trợ lý giọng nói hai chiều.\n"
+        "Còn đây là một câu cực kỳ dài có nhiều mệnh đề, mệnh đề thứ nhất giải thích kiến trúc "
+        "producer và consumer, mệnh đề thứ hai đảm bảo cắt âm thanh dưới hai mươi mili giây: "
+        "mệnh đề thứ ba kiểm tra không rớt bất kỳ từ nào trong toàn bộ đoạn văn bản này; "
+        "mệnh đề cuối cùng kết thúc gọn gàng.\n"
+        "Xong."
+    )
+    chunks = split_speech_chunks(text, first_chunk_max=120, max_chars=220, min_merge_chars=35)
+    assert len(chunks) >= 2
+    assert len(chunks[0]) <= 120
+    assert all(len(c) <= 220 for c in chunks[1:])
+
+    original_words = text.split()
+    chunk_words = " ".join(chunks).split()
+    assert chunk_words == original_words

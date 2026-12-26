@@ -14,6 +14,7 @@
     "sample_rate": 16000,
     "beam_size": 3,
     "vad_filter": true,
+    "initial_prompt": "",
     "initial_prompt_vi": "Antigravity, GitHub, Windows, CapCut, Playwright, PowerShell, VS Code, Chrome, npm, pytest, uvx, windows-mcp, dừng lại, hủy, ngưng, tắt ngay.",
     "initial_prompt_en": "Antigravity, GitHub, Windows, CapCut, Playwright, PowerShell, VS Code, Chrome, npm, pytest, uvx, windows-mcp, stop, abort, cancel."
   },
@@ -85,5 +86,30 @@
     "opacity": 0.92,
     "margin_right": 24,
     "margin_top": 24
+  },
+  "post_process": {
+    "enabled": false,
+    "base_url": "http://localhost:1234/v1",
+    "model": "qwen/qwen3-14b",
+    "mode": "clean",
+    "timeout_sec": 0.8,
+    "temperature": 0.15,
+    "max_tokens": 256,
+    "reasoning_effort": "none",
+    "glossary": [
+      "Antigravity",
+      "pytest",
+      "ruff",
+      "uv",
+      "pyproject.toml",
+      "LM Studio"
+    ]
+  },
+  "voice_macros": {
+    "enabled": true,
+    "prompts": {
+      "review diff": "Review the current git diff for bugs, edge cases, and missing tests.",
+      "kiểm tra test": "Chạy ruff check và pytest rồi tóm tắt kết quả ngắn gọn."
+    }
   }
 }

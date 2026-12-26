@@ -7,12 +7,14 @@ import os
 import sys
 import threading
 import wave
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from .config import AppConfig
+from .post_processor import build_whisper_initial_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -177,7 +179,11 @@ class WhisperSTTEngine:
         vad_filter: bool | None = None,
     ) -> str:
         lang = language or self.config.language
-        prompt = self.config.active_initial_prompt if initial_prompt is None else initial_prompt
+        if initial_prompt is None:
+            base_prompt = self.config.stt.initial_prompt or self.config.active_initial_prompt
+            prompt = build_whisper_initial_prompt(base_prompt, self.config.post_process.glossary)
+        else:
+            prompt = initial_prompt
         use_vad = self.config.stt.vad_filter if vad_filter is None else vad_filter
         segments, _ = self._model.transcribe(
             audio,
@@ -290,12 +296,24 @@ def write_sample_wav(path: Path, duration_sec: float = 0.6, sample_rate: int = 1
 class AudioRecorder:
     """Low-latency microphone recorder using sounddevice with instant emergency abort."""
 
-    def __init__(self, sample_rate: int = 16000) -> None:
+    def __init__(
+        self,
+        sample_rate: int = 16000,
+        max_duration_sec: float = 60.0,
+        on_level: Callable[[float], None] | None = None,
+    ) -> None:
         self.sample_rate = sample_rate
+        self.max_duration_sec = max(1.0, float(max_duration_sec))
+        self._max_samples = max(1, int(self.sample_rate * self.max_duration_sec))
+        self._on_level = on_level
         self._lock = threading.Lock()
         self._chunks: list[np.ndarray] = []
+        self._collected_samples = 0
+        self._smoothed_level = 0.0
         self._stream: Any = None
         self._recording = False
+        self._starting = False
+        self._capturing_chunk = False
         self._aborted = False
 
     @property
@@ -303,23 +321,49 @@ class AudioRecorder:
         with self._lock:
             return self._recording
 
+    def _emit_level(self, level: float) -> None:
+        cb = self._on_level
+        if cb is not None:
+            try:
+                cb(max(0.0, min(1.0, float(level))))
+            except Exception:
+                pass
+
     def start(self) -> bool:
         """Start capturing mono float32 microphone audio."""
         import sounddevice as sd
 
         with self._lock:
-            if self._recording:
+            if self._recording or self._starting:
                 return False
+            self._starting = True
             self._chunks = []
+            self._collected_samples = 0
+            self._smoothed_level = 0.0
             self._aborted = False
-            self._recording = True
 
-            def _callback(indata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
-                del frames, time_info, status
-                with self._lock:
-                    if self._recording and not self._aborted:
-                        self._chunks.append(indata[:, 0].copy())
+        def _callback(indata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
+            del frames, time_info, status
+            level_to_emit: float | None = None
+            with self._lock:
+                if (self._recording or self._starting) and not self._aborted:
+                    mono = indata[:, 0]
+                    if self._collected_samples < self._max_samples:
+                        remaining = self._max_samples - self._collected_samples
+                        clipped = mono[:remaining].copy()
+                        if clipped.size > 0:
+                            self._chunks.append(clipped)
+                            self._collected_samples += int(clipped.size)
+                    if mono.size > 0:
+                        rms = float(np.sqrt(np.mean(np.square(mono))))
+                        normalized = min(1.0, rms * 5.0)
+                        self._smoothed_level = (0.35 * self._smoothed_level) + (0.65 * normalized)
+                        level_to_emit = self._smoothed_level
+            if level_to_emit is not None:
+                self._emit_level(level_to_emit)
 
+        stream: Any = None
+        try:
             stream = sd.InputStream(
                 samplerate=self.sample_rate,
                 channels=1,
@@ -327,8 +371,48 @@ class AudioRecorder:
                 callback=_callback,
             )
             stream.start()
-            self._stream = stream
-            return True
+        except Exception:
+            if stream is not None:
+                try:
+                    stream.abort()
+                except Exception:
+                    pass
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            with self._lock:
+                self._stream = None
+                self._starting = False
+                self._recording = False
+                self._chunks = []
+                self._collected_samples = 0
+                self._smoothed_level = 0.0
+            self._emit_level(0.0)
+            raise
+
+        abort_now = False
+        with self._lock:
+            if self._aborted:
+                self._starting = False
+                self._recording = False
+                self._stream = None
+                abort_now = True
+            else:
+                self._stream = stream
+                self._recording = True
+                self._starting = False
+
+        if abort_now:
+            try:
+                stream.abort()
+                stream.close()
+            except Exception:
+                pass
+            self._emit_level(0.0)
+            return False
+
+        return True
 
     def stop(self) -> np.ndarray:
         """Stop capturing and return concatenated float32 mono audio (empty if aborted)."""
@@ -337,8 +421,11 @@ class AudioRecorder:
             self._stream = None
             was_aborted = self._aborted
             self._recording = False
+            self._starting = False
             chunks = list(self._chunks)
             self._chunks = []
+            self._collected_samples = 0
+            self._smoothed_level = 0.0
 
         if stream is not None:
             try:
@@ -346,6 +433,8 @@ class AudioRecorder:
                 stream.close()
             except Exception:
                 pass
+
+        self._emit_level(0.0)
 
         if was_aborted or not chunks:
             return np.zeros(0, dtype=np.float32)
@@ -356,7 +445,10 @@ class AudioRecorder:
         with self._lock:
             self._aborted = True
             self._recording = False
+            self._starting = False
             self._chunks = []
+            self._collected_samples = 0
+            self._smoothed_level = 0.0
             stream = self._stream
             self._stream = None
 
@@ -367,6 +459,8 @@ class AudioRecorder:
             except Exception:
                 pass
 
+        self._emit_level(0.0)
+
     def capture_chunk(
         self,
         duration_sec: float,
@@ -374,6 +468,11 @@ class AudioRecorder:
     ) -> np.ndarray:
         """Capture a fixed-duration audio slice for Voice Guard, cancellable immediately."""
         import sounddevice as sd
+
+        with self._lock:
+            if self._recording or self._starting or self._capturing_chunk:
+                return np.zeros(0, dtype=np.float32)
+            self._capturing_chunk = True
 
         chunks: list[np.ndarray] = []
         done_event = threading.Event()
@@ -383,7 +482,7 @@ class AudioRecorder:
         def _callback(indata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
             nonlocal collected
             del time_info, status
-            if cancel_event.is_set():
+            if cancel_event.is_set() or self._recording or self._starting:
                 done_event.set()
                 raise sd.CallbackAbort
             chunks.append(indata[:, 0].copy())
@@ -400,11 +499,14 @@ class AudioRecorder:
                 callback=_callback,
             ):
                 while not done_event.wait(timeout=0.05):
-                    if cancel_event.is_set():
+                    if cancel_event.is_set() or self._recording or self._starting:
                         break
         except Exception:
             return np.zeros(0, dtype=np.float32)
+        finally:
+            with self._lock:
+                self._capturing_chunk = False
 
-        if cancel_event.is_set() or not chunks:
+        if cancel_event.is_set() or self._recording or not chunks:
             return np.zeros(0, dtype=np.float32)
         return np.concatenate(chunks)[:target_samples].astype(np.float32, copy=False)

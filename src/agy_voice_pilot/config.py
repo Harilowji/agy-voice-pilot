@@ -38,6 +38,7 @@ DEFAULT_CONFIG_DICT: dict[str, Any] = {
         "sample_rate": 16000,
         "beam_size": 3,
         "vad_filter": True,
+        "initial_prompt": "",
         "initial_prompt_vi": (
             "Antigravity, GitHub, Windows, CapCut, Playwright, PowerShell, "
             "VS Code, Chrome, npm, pytest, uvx, windows-mcp, dừng lại, hủy, ngưng, tắt ngay."
@@ -116,6 +117,31 @@ DEFAULT_CONFIG_DICT: dict[str, Any] = {
         "margin_right": 24,
         "margin_top": 24,
     },
+    "post_process": {
+        "enabled": False,
+        "base_url": "http://localhost:1234/v1",
+        "model": "qwen/qwen3-14b",
+        "mode": "clean",
+        "timeout_sec": 0.8,
+        "temperature": 0.15,
+        "max_tokens": 256,
+        "reasoning_effort": "none",
+        "glossary": [
+            "Antigravity",
+            "pytest",
+            "ruff",
+            "uv",
+            "pyproject.toml",
+            "LM Studio",
+        ],
+    },
+    "voice_macros": {
+        "enabled": True,
+        "prompts": {
+            "review diff": "Review the current git diff for bugs, edge cases, and missing tests.",
+            "kiểm tra test": "Chạy ruff check và pytest rồi tóm tắt kết quả ngắn gọn.",
+        },
+    },
 }
 
 FLAT_PATH_KEYS = ("whisper_model_dir", "temp_dir", "reply_file", "uv_cache_dir")
@@ -145,6 +171,7 @@ class SttConfig:
     sample_rate: int = 16000
     beam_size: int = 3
     vad_filter: bool = True
+    initial_prompt: str = ""
     initial_prompt_vi: str = ""
     initial_prompt_en: str = ""
 
@@ -200,6 +227,25 @@ class HudConfig:
 
 
 @dataclass
+class PostProcessConfig:
+    enabled: bool = False
+    base_url: str = "http://localhost:1234/v1"
+    model: str = "qwen/qwen3-14b"
+    mode: str = "clean"
+    timeout_sec: float = 0.8
+    temperature: float = 0.15
+    max_tokens: int = 256
+    reasoning_effort: str = "none"
+    glossary: list[str] = field(default_factory=list)
+
+
+@dataclass
+class VoiceMacrosConfig:
+    enabled: bool = True
+    prompts: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class AppConfig:
     project_root: Path
     language: str
@@ -210,6 +256,8 @@ class AppConfig:
     emergency_stop: EmergencyStopConfig
     dispatcher: DispatcherConfig
     hud: HudConfig
+    post_process: PostProcessConfig = field(default_factory=PostProcessConfig)
+    voice_macros: VoiceMacrosConfig = field(default_factory=VoiceMacrosConfig)
 
     @property
     def active_voice(self) -> str:
@@ -219,6 +267,8 @@ class AppConfig:
 
     @property
     def active_initial_prompt(self) -> str:
+        if self.stt.initial_prompt.strip():
+            return self.stt.initial_prompt.strip()
         if self.language.lower().startswith("en"):
             return self.stt.initial_prompt_en
         return self.stt.initial_prompt_vi
@@ -331,6 +381,14 @@ def load_config(
         merged["emergency_stop"]["mouse_corner_failsafe"] = _parse_bool(
             env_map["AGY_VOICE_MOUSE_CORNER_FAILSAFE"]
         )
+    if env_map.get("AGY_VOICE_POST_PROCESS_ENABLED"):
+        merged.setdefault("post_process", {})["enabled"] = _parse_bool(
+            env_map["AGY_VOICE_POST_PROCESS_ENABLED"]
+        )
+    if env_map.get("AGY_VOICE_POST_PROCESS_MODE"):
+        merged.setdefault("post_process", {})["mode"] = (
+            env_map["AGY_VOICE_POST_PROCESS_MODE"].strip().lower()
+        )
 
     raw_paths = merged["paths"]
     uv_cache_raw = str(raw_paths.get("uv_cache_dir", "") or "").strip()
@@ -339,6 +397,20 @@ def load_config(
         temp_dir=_resolve_path(str(raw_paths["temp_dir"]), root),
         reply_file=str(raw_paths.get("reply_file", "reply.txt")),
         uv_cache_dir=_resolve_path(uv_cache_raw, root) if uv_cache_raw else None,
+    )
+
+    raw_post_process = merged.get("post_process")
+    post_process_cfg = (
+        PostProcessConfig(**raw_post_process)
+        if isinstance(raw_post_process, dict)
+        else PostProcessConfig()
+    )
+
+    raw_voice_macros = merged.get("voice_macros")
+    voice_macros_cfg = (
+        VoiceMacrosConfig(**raw_voice_macros)
+        if isinstance(raw_voice_macros, dict)
+        else VoiceMacrosConfig()
     )
 
     cfg = AppConfig(
@@ -351,6 +423,8 @@ def load_config(
         emergency_stop=EmergencyStopConfig(**merged["emergency_stop"]),
         dispatcher=DispatcherConfig(**merged["dispatcher"]),
         hud=HudConfig(**merged["hud"]),
+        post_process=post_process_cfg,
+        voice_macros=voice_macros_cfg,
     )
 
     if create_dirs:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import logging.handlers
 import threading
 import time
 from pathlib import Path
@@ -14,11 +15,68 @@ import numpy as np
 from .config import AppConfig, ensure_utf8_stdio, load_config
 from .dispatcher import SafeDispatcher, get_clipboard_text, send_ctrl_c
 from .emergency_stop import EmergencyStopController, EmergencyStopResult, MouseCornerFailsafe
+from .hotkeys import HotkeyMatcher
 from .hud import VoicePilotHUD
+from .instance_guard import SingleInstanceGuard
+from .post_processor import LocalLLMPostProcessor
 from .stt_engine import AudioRecorder, WhisperSTTEngine
 from .tts_engine import ReplyFileWatcher, TTSEngine
+from .voice_macros import MacroMatch, VoiceMacroRouter
 
 logger = logging.getLogger(__name__)
+
+
+def setup_logging(temp_dir: Path, verbose: bool = False) -> logging.Logger:
+    """Configure console + 2MB rotating UTF-8 file logging without duplicate handlers."""
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    log_path = (temp_dir / "agy-voice-pilot.log").resolve()
+    level = logging.DEBUG if verbose else logging.INFO
+    formatter = logging.Formatter("[%(asctime)s] %(levelname)s %(name)s: %(message)s")
+
+    root_logger = logging.getLogger()
+    root_logger.setLevel(level)
+
+    has_console = False
+    existing_file_handler: logging.Handler | None = None
+
+    for handler in list(root_logger.handlers):
+        kind = getattr(handler, "_agy_handler_kind", None)
+        if kind == "console":
+            has_console = True
+            handler.setLevel(level)
+        elif kind == "rotating_file":
+            existing_path = getattr(handler, "_agy_log_path", None)
+            if existing_path == log_path:
+                existing_file_handler = handler
+                handler.setLevel(level)
+            else:
+                root_logger.removeHandler(handler)
+                try:
+                    handler.close()
+                except Exception:
+                    pass
+
+    if not has_console:
+        console_handler = logging.StreamHandler()
+        console_handler.setLevel(level)
+        console_handler.setFormatter(formatter)
+        console_handler._agy_handler_kind = "console"  # type: ignore[attr-defined]
+        root_logger.addHandler(console_handler)
+
+    if existing_file_handler is None:
+        file_handler = logging.handlers.RotatingFileHandler(
+            filename=str(log_path),
+            maxBytes=2 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        file_handler.setLevel(level)
+        file_handler.setFormatter(formatter)
+        file_handler._agy_handler_kind = "rotating_file"  # type: ignore[attr-defined]
+        file_handler._agy_log_path = log_path  # type: ignore[attr-defined]
+        root_logger.addHandler(file_handler)
+
+    return root_logger
 
 
 class VoicePilotApp:
@@ -28,12 +86,28 @@ class VoicePilotApp:
         self.config = config
         self.use_hud = use_hud
 
-        self.recorder = AudioRecorder(sample_rate=config.stt.sample_rate)
+        self.recorder = AudioRecorder(
+            sample_rate=config.stt.sample_rate,
+            on_level=self._on_audio_level,
+        )
         self.stt = WhisperSTTEngine(config)
+        self.post_processor = LocalLLMPostProcessor(config.post_process)
+        self.voice_macro_router = VoiceMacroRouter(
+            config.voice_macros,
+            base_dir=config.project_root,
+        )
+        self.hotkey_matcher = HotkeyMatcher(
+            bindings={
+                "emergency_stop": config.hotkeys.emergency_stop,
+                "push_to_talk": config.hotkeys.push_to_talk,
+                "read_clipboard": config.hotkeys.read_clipboard,
+            },
+        )
         self.tts = TTSEngine(config, on_speaking_change=self._on_speaking_change)
         self.dispatcher = SafeDispatcher(
             config.dispatcher,
             on_status=self._set_hud_status,
+            on_countdown=self._on_dispatch_countdown,
         )
         self.emergency_stop = EmergencyStopController(
             config=config.emergency_stop,
@@ -63,7 +137,6 @@ class VoicePilotApp:
         self._shutdown_event = threading.Event()
         self._kb_listener: Any = None
         self._ptt_active = False
-        self._pressed_modifiers: set[str] = set()
         self._lock = threading.Lock()
 
         self.hud: VoicePilotHUD | None = None
@@ -82,6 +155,14 @@ class VoicePilotApp:
         if self.hud is not None:
             self.hud.set_status(status, detail)
 
+    def _on_audio_level(self, level: float) -> None:
+        if self.hud is not None:
+            self.hud.set_audio_level(level)
+
+    def _on_dispatch_countdown(self, preview: str, remaining: float, total: float) -> None:
+        if self.hud is not None:
+            self.hud.set_countdown(preview, remaining, total)
+
     def _on_speaking_change(self, speaking: bool) -> None:
         if speaking:
             self._set_hud_status("SPEAKING", "Reading response via edge-tts")
@@ -94,6 +175,7 @@ class VoicePilotApp:
 
     def _on_emergency_stopped(self, result: EmergencyStopResult) -> None:
         self._ptt_active = False
+        self._on_audio_level(0.0)
         killed_info = f"killed={len(result.killed_pids)}" if result.killed_pids else "no mcp proc"
         self._set_hud_status(
             "STOPPED (MCP CUT)",
@@ -165,10 +247,12 @@ class VoicePilotApp:
         self.tts.stop_immediately()
         try:
             self.recorder.start()
-            self._set_hud_status("LISTENING", "Release F9 to transcribe...")
+            ptt_label = self.config.hotkeys.push_to_talk.upper()
+            self._set_hud_status("LISTENING", f"Release {ptt_label} to transcribe...")
         except Exception as exc:
             with self._lock:
                 self._ptt_active = False
+            self._on_audio_level(0.0)
             logger.error("Failed to start audio capture: %s", exc)
             self._set_hud_status("BLOCKED", f"Mic error: {exc}")
 
@@ -179,6 +263,7 @@ class VoicePilotApp:
             self._ptt_active = False
 
         audio = self.recorder.stop()
+        self._on_audio_level(0.0)
         if audio.size < int(self.config.stt.sample_rate * 0.15):
             self._set_hud_status("IDLE", "Too short — ignored")
             return
@@ -190,26 +275,69 @@ class VoicePilotApp:
             daemon=True,
         ).start()
 
+    def _execute_macro(self, match: MacroMatch) -> str | None:
+        """Execute a built-in control intent, or return expanded prompt text for dispatch."""
+        if match.action == "mute_tts":
+            self.tts.stop_immediately()
+            self._set_hud_status("IDLE", "TTS muted")
+            return None
+        if match.action == "read_clipboard":
+            self.handle_read_clipboard()
+            return None
+        if match.action == "set_mode_safe":
+            self.dispatcher.set_mode("SAFE_PASTE")
+            if self.hud is not None:
+                self.hud.set_mode_label("SAFE_PASTE")
+            self._set_hud_status("IDLE", "Dispatch mode -> SAFE_PASTE")
+            return None
+        if match.action == "set_mode_auto":
+            self.dispatcher.set_mode("AUTO_SEND")
+            if self.hud is not None:
+                self.hud.set_mode_label("AUTO_SEND")
+            self._set_hud_status("IDLE", "Dispatch mode -> AUTO_SEND")
+            return None
+        if match.action == "expand_prompt":
+            return match.payload
+        return None
+
     def _process_recorded_audio(self, audio: np.ndarray) -> None:
         self._set_hud_status("THINKING", f"Transcribing ({self.stt.backend_label})...")
         try:
-            transcript = self.stt.transcribe(audio)
+            raw_transcript = self.stt.transcribe(audio)
         except Exception as exc:
             logger.error("STT failed: %s", exc)
             self._set_hud_status("BLOCKED", f"STT error: {exc}")
             return
 
-        if not transcript:
+        if not raw_transcript:
             self._set_hud_status("IDLE", "No speech detected")
             return
 
-        # Layer 3 Voice Stop Intercept: NEVER paste stop words into chat!
-        if self.emergency_stop.check_voice_transcript(transcript) is not None:
+        # 1. Layer 3 Voice Stop Intercept MUST run FIRST!
+        if self.emergency_stop.check_voice_transcript(raw_transcript) is not None:
             return
 
-        result = self.dispatcher.dispatch(transcript)
+        # 2. Local Voice Macros / Control Intent Router (bypass LLM rewriting)
+        macro_match = self.voice_macro_router.match(raw_transcript)
+        if macro_match is not None:
+            expanded = self._execute_macro(macro_match)
+            if expanded is None:
+                return
+            result = self.dispatcher.dispatch(expanded)
+            if result.status in {"PASTED", "SENT"}:
+                self._set_hud_status("IDLE", f"{result.status}: {expanded[:44]}")
+            return
+
+        # 3. Optional local LLM post-processing -> SafeDispatcher
+        final_text = raw_transcript
+        if self.config.post_process.enabled:
+            self._set_hud_status("THINKING", "Polishing transcript (local LLM)...")
+            post_res = self.post_processor.process(raw_transcript, language=self.config.language)
+            final_text = post_res.text
+
+        result = self.dispatcher.dispatch(final_text)
         if result.status in {"PASTED", "SENT"}:
-            self._set_hud_status("IDLE", f"{result.status}: {transcript[:44]}")
+            self._set_hud_status("IDLE", f"{result.status}: {final_text[:44]}")
 
     def handle_read_clipboard(self) -> None:
         clip = get_clipboard_text().strip()
@@ -221,37 +349,20 @@ class VoicePilotApp:
     def _start_keyboard_listener(self) -> None:
         from pynput import keyboard
 
-        ptt_name = self.config.hotkeys.push_to_talk.lower()
-        stop_name = self.config.hotkeys.emergency_stop.lower()
-
-        def _key_name(key: Any) -> str:
-            if hasattr(key, "name") and key.name:
-                return str(key.name).lower()
-            if hasattr(key, "char") and key.char:
-                return str(key.char).lower()
-            return ""
+        stop_label = self.config.hotkeys.emergency_stop.upper()
 
         def _on_press(key: Any) -> None:
-            name = _key_name(key)
-            if name in {"ctrl_l", "ctrl_r", "ctrl"}:
-                self._pressed_modifiers.add("ctrl")
-            elif name in {"alt_l", "alt_r", "alt", "alt_gr"}:
-                self._pressed_modifiers.add("alt")
-
-            if name == stop_name:
-                self.emergency_stop.trigger(source=f"hotkey:{stop_name.upper()}")
+            if key == keyboard.Key.esc and self.dispatcher.is_countdown_active:
+                self.dispatcher.cancel_pending()
+                self._set_hud_status("IDLE", "Cancelled auto-send (Esc)")
                 return
 
-            if name == ptt_name:
+            action = self.hotkey_matcher.on_press(key)
+            if action == "emergency_stop":
+                self.emergency_stop.trigger(source=f"hotkey:{stop_label}")
+            elif action == "push_to_talk":
                 self.handle_push_to_talk_press()
-                return
-
-            # Ctrl+Alt+R to speak clipboard content
-            if (
-                "ctrl" in self._pressed_modifiers
-                and "alt" in self._pressed_modifiers
-                and (name == "r" or getattr(key, "vk", None) == 0x52)
-            ):
+            elif action == "read_clipboard":
                 threading.Thread(
                     target=self.handle_read_clipboard,
                     name="agy-read-clipboard",
@@ -259,12 +370,8 @@ class VoicePilotApp:
                 ).start()
 
         def _on_release(key: Any) -> None:
-            name = _key_name(key)
-            if name in {"ctrl_l", "ctrl_r", "ctrl"}:
-                self._pressed_modifiers.discard("ctrl")
-            elif name in {"alt_l", "alt_r", "alt", "alt_gr"}:
-                self._pressed_modifiers.discard("alt")
-            if name == ptt_name:
+            action = self.hotkey_matcher.on_release(key)
+            if action == "push_to_talk":
                 self.handle_push_to_talk_release()
 
         listener = keyboard.Listener(on_press=_on_press, on_release=_on_release)
@@ -332,6 +439,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-hud", action="store_true", help="Run without floating HUD window.")
     parser.add_argument("--smoke-hud", action="store_true", help="Launch HUD and auto-close after 1s.")
     parser.add_argument("--check-stt", action="store_true", help="Load faster-whisper and print backend info.")
+    parser.add_argument("--allow-multiple", action="store_true", help="Allow multiple concurrent instances.")
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging.")
     return parser
 
@@ -339,12 +447,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     ensure_utf8_stdio()
     args = build_arg_parser().parse_args(argv)
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="[%(asctime)s] %(levelname)s %(name)s: %(message)s",
-    )
 
     config = load_config(local_path=args.config_local)
+    setup_logging(config.paths.temp_dir, verbose=args.verbose)
     if args.mode:
         config.dispatcher.default_mode = args.mode
 
@@ -362,8 +467,19 @@ def main(argv: list[str] | None = None) -> int:
         hud.run(auto_close_ms=1000)
         return 0
 
-    app = VoicePilotApp(config=config, use_hud=not args.no_hud)
-    app.run()
+    guard: SingleInstanceGuard | None = None
+    if not args.allow_multiple:
+        guard = SingleInstanceGuard()
+        if not guard.acquire():
+            logger.warning("Another agy-voice-pilot instance is already running. Exiting cleanly.")
+            return 0
+
+    try:
+        app = VoicePilotApp(config=config, use_hud=not args.no_hud)
+        app.run()
+    finally:
+        if guard is not None:
+            guard.release()
     return 0
 
 

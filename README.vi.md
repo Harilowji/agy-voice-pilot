@@ -6,6 +6,16 @@
 
 ---
 
+## Có gì mới trong v0.2.0
+
+- **TTS tách câu (Producer–Consumer) & bộ lọc code/traceback:** Tự loại bỏ Python traceback, gom các khối mã rào thành thông báo ngắn, thay URL thô thành `"đường dẫn"` và phát sớm câu đầu tiên (tái sử dụng `OutputStream` tránh tiếng lách cách, giữ nguyên ngắt tiếng `<20ms`).
+- **Thanh đo mức mic 4px & đếm ngược `AUTO_SEND` hủy bằng `Esc`:** Hiển thị mức RMS thời gian thực ngay trên HUD không cướp focus và thanh tiến trình đếm ngược `1.2s` kèm xem trước nội dung, bấm `Esc` hủy tức thì (không chặn `Enter`).
+- **Hậu xử lý transcript bằng Local LLM không thêm thư viện + từ điển Whisper:** Hỗ trợ endpoint OpenAI-compatible (như LM Studio, mặc định tắt, fail-open tuyệt đối khi quá hạn/lỗi/sinh dài) cùng `initial_prompt` tự gộp glossary cho `faster-whisper`.
+- **Phím tắt cấu hình động, khóa 1 phiên chạy, log xoay vòng & Voice Macros:** Chống kẹt phím modifier bằng Win32 `GetAsyncKeyState` + debounce, khóa Windows mutex chống chạy trùng phiên, file log xoay vòng `2 MB` (`agy-voice-pilot.log`), và bộ nhận lệnh nhanh VI/EN + macro prompt (hỗ trợ `file:` chống path traversal).
+- **Sửa lỗi độ ổn định:** Chống kích hoạt nhầm Mouse Corner Failsafe trên màn hình phụ có tọa độ âm, khớp chính xác `process_stem` tránh bắt nhầm tab trình duyệt, chấm dứt đệ quy tiến trình con của `windows-mcp`, và khóa đồng bộ + giới hạn thời lượng ghi âm mic.
+
+---
+
 ## Điểm nổi bật
 
 - **Nhận giọng nói cục bộ (`faster-whisper`):** Tải model `small` vào thư mục cấu hình, tự ưu tiên GPU CUDA (`float16`) và fallback mượt sang CPU (`int8`) nếu thiếu DLL CUDA — không crash khi khởi động. Hỗ trợ `initial_prompt` tiếng Việt pha thuật ngữ kỹ thuật.
