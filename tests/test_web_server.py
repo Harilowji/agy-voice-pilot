@@ -135,9 +135,9 @@ def test_lm_studio_streaming_models_and_progressive_tts(repo_root: Path, tmp_pat
         b'data: {"choices":[{"delta":{"content":"Chuc ban code vui."}}]}\n',
         b"data: [DONE]\n",
     ]
-    models_body = json.dumps({"data": [{"id": "qwen/qwen3-14b"}, {"id": "qwen/qwen4-35b-a3b"}]}).encode(
-        "utf-8"
-    )
+    models_body = json.dumps(
+        {"data": [{"id": "qwen/qwen3-14b"}, {"id": "qwen/qwen4-35b-a3b"}]}
+    ).encode("utf-8")
 
     def _fake_opener(req: urllib.request.Request, timeout: float) -> _FakeStreamResponse:
         del timeout
@@ -170,7 +170,11 @@ def test_lm_studio_streaming_models_and_progressive_tts(repo_root: Path, tmp_pat
             r_send = client.post(
                 f"/api/sessions/{sess['id']}/messages",
                 headers=headers,
-                json={"content": "Chào trợ lý", "engine": "lm_studio", "model": "qwen/qwen4-35b-a3b"},
+                json={
+                    "content": "Chào trợ lý",
+                    "engine": "lm_studio",
+                    "model": "qwen/qwen4-35b-a3b",
+                },
             )
             assert r_send.status_code == 200
 
@@ -187,7 +191,9 @@ def test_lm_studio_streaming_models_and_progressive_tts(repo_root: Path, tmp_pat
         assert "chat_stream_delta" in event_types
         assert "chat_stream_done" in event_types
 
-        msgs = client.get(f"/api/sessions/{sess['id']}/messages", headers=headers).json()["messages"]
+        msgs = client.get(f"/api/sessions/{sess['id']}/messages", headers=headers).json()[
+            "messages"
+        ]
         assert len(msgs) == 2
         assert msgs[1]["role"] == "assistant"
         assert "He thong da san sang hoat dong." in msgs[1]["content"]
@@ -224,7 +230,9 @@ def test_antigravity_bridge_estop_ws_and_safe_config_patch(repo_root: Path, tmp_
     controller.pilot.dispatcher.dispatch = _fake_dispatch  # type: ignore[method-assign]
     controller.pilot.emergency_stop.trigger = (  # type: ignore[method-assign]
         lambda source="manual": (
-            res := EmergencyStopResult(source=source, killed_pids=[777], ctrl_c_sent=False, elapsed_ms=4.2),
+            res := EmergencyStopResult(
+                source=source, killed_pids=[777], ctrl_c_sent=False, elapsed_ms=4.2
+            ),
             controller.on_pilot_emergency_stop(res),
         )[0]
     )
@@ -261,7 +269,9 @@ def test_antigravity_bridge_estop_ws_and_safe_config_patch(repo_root: Path, tmp_
                 seen_types.add(str(ev.get("type")))
             assert "emergency_stop" in seen_types
 
-        msgs = client.get(f"/api/sessions/{sess['id']}/messages", headers=headers).json()["messages"]
+        msgs = client.get(f"/api/sessions/{sess['id']}/messages", headers=headers).json()[
+            "messages"
+        ]
         assert any(m["role"] == "assistant" and "ruff check xong" in m["content"] for m in msgs)
 
         # 3. Safe config.local.json atomic update preserves paths & rejects disallowed fields
@@ -285,7 +295,11 @@ def test_antigravity_bridge_estop_ws_and_safe_config_patch(repo_root: Path, tmp_
             json={
                 "patch": {
                     "dispatcher": {"default_mode": "AUTO_SEND"},
-                    "post_process": {"enabled": True, "mode": "polish", "glossary": ["FastAPI", "SQLite"]},
+                    "post_process": {
+                        "enabled": True,
+                        "mode": "polish",
+                        "glossary": ["FastAPI", "SQLite"],
+                    },
                     "voice_macros": {"prompts": {"deploy check": "Run ruff and pytest"}},
                 }
             },

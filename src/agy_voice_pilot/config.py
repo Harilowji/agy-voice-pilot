@@ -58,6 +58,7 @@ DEFAULT_CONFIG_DICT: dict[str, Any] = {
         "volume": "+0%",
         "watch_reply_file": True,
         "reply_poll_interval_sec": 0.4,
+        "offline_fallback": True,
     },
     "hotkeys": {
         "push_to_talk": "f9",
@@ -172,8 +173,22 @@ DEFAULT_CONFIG_DICT: dict[str, Any] = {
         "default_engine": "antigravity",
         "antigravity_mode": "cli",
         "workspace_dir": "",
+        "workspace_profiles": {},
+        "active_workspace_profile": "",
         "auto_read_tts": True,
         "show_mini_hud": False,
+    },
+    "memory": {
+        "enabled": True,
+        "max_context_chars": 600,
+    },
+    "call_mode": {
+        "avatar_style": "mascot",
+        "hands_free_silence_sec": 0.9,
+        "hands_free_speech_threshold": 0.025,
+        "hands_free_max_utterance_sec": 25.0,
+        "barge_in_enabled": False,
+        "barge_in_multiplier": 2.5,
     },
 }
 
@@ -220,6 +235,7 @@ class TtsConfig:
     volume: str = "+0%"
     watch_reply_file: bool = True
     reply_poll_interval_sec: float = 0.4
+    offline_fallback: bool = True
 
 
 @dataclass
@@ -299,8 +315,26 @@ class UiConfig:
     default_engine: str = "antigravity"
     antigravity_mode: str = "cli"
     workspace_dir: str = ""
+    workspace_profiles: dict[str, str] = field(default_factory=dict)
+    active_workspace_profile: str = ""
     auto_read_tts: bool = True
     show_mini_hud: bool = False
+
+
+@dataclass
+class MemoryConfig:
+    enabled: bool = True
+    max_context_chars: int = 600
+
+
+@dataclass
+class CallModeConfig:
+    avatar_style: str = "mascot"
+    hands_free_silence_sec: float = 0.9
+    hands_free_speech_threshold: float = 0.025
+    hands_free_max_utterance_sec: float = 25.0
+    barge_in_enabled: bool = False
+    barge_in_multiplier: float = 2.5
 
 
 @dataclass
@@ -318,6 +352,8 @@ class AppConfig:
     voice_macros: VoiceMacrosConfig = field(default_factory=VoiceMacrosConfig)
     desktop_commander: DesktopCommanderConfig = field(default_factory=DesktopCommanderConfig)
     ui: UiConfig = field(default_factory=UiConfig)
+    memory: MemoryConfig = field(default_factory=MemoryConfig)
+    call_mode: CallModeConfig = field(default_factory=CallModeConfig)
 
     @property
     def active_voice(self) -> str:
@@ -488,6 +524,14 @@ def load_config(
     raw_ui = merged.get("ui")
     ui_cfg = UiConfig(**raw_ui) if isinstance(raw_ui, dict) else UiConfig()
 
+    raw_memory = merged.get("memory")
+    memory_cfg = MemoryConfig(**raw_memory) if isinstance(raw_memory, dict) else MemoryConfig()
+
+    raw_call_mode = merged.get("call_mode")
+    call_mode_cfg = (
+        CallModeConfig(**raw_call_mode) if isinstance(raw_call_mode, dict) else CallModeConfig()
+    )
+
     cfg = AppConfig(
         project_root=root,
         language=str(merged.get("language", "vi")),
@@ -502,6 +546,8 @@ def load_config(
         voice_macros=voice_macros_cfg,
         desktop_commander=desktop_cmd_cfg,
         ui=ui_cfg,
+        memory=memory_cfg,
+        call_mode=call_mode_cfg,
     )
 
     if create_dirs:
@@ -523,7 +569,15 @@ _SAFE_EDITABLE_FIELDS: dict[str, set[str]] = {
         "reasoning_effort",
         "glossary",
     },
-    "tts": {"enabled", "voice_vi", "voice_vi_alt", "voice_en", "rate", "volume"},
+    "tts": {
+        "enabled",
+        "voice_vi",
+        "voice_vi_alt",
+        "voice_en",
+        "rate",
+        "volume",
+        "offline_fallback",
+    },
     "hotkeys": {"push_to_talk", "emergency_stop", "read_clipboard"},
     "voice_macros": {"enabled", "prompts"},
     "desktop_commander": {"enabled", "use_llm_intent_parser", "scan_start_menu", "apps", "links"},
@@ -533,9 +587,20 @@ _SAFE_EDITABLE_FIELDS: dict[str, set[str]] = {
         "default_engine",
         "antigravity_mode",
         "workspace_dir",
+        "workspace_profiles",
+        "active_workspace_profile",
         "auto_read_tts",
         "show_mini_hud",
         "app_window_mode",
+    },
+    "memory": {"enabled", "max_context_chars"},
+    "call_mode": {
+        "avatar_style",
+        "hands_free_silence_sec",
+        "hands_free_speech_threshold",
+        "hands_free_max_utterance_sec",
+        "barge_in_enabled",
+        "barge_in_multiplier",
     },
 }
 
@@ -566,7 +631,9 @@ def sanitize_editable_config_patch(patch: dict[str, Any]) -> dict[str, Any]:
                 if value is None or value == "":
                     sec_clean[key] = None
                 elif isinstance(value, bool):
-                    raise ValueError("stt.input_device must be an integer index, device name, or null")
+                    raise ValueError(
+                        "stt.input_device must be an integer index, device name, or null"
+                    )
                 elif isinstance(value, int):
                     if value < 0:
                         raise ValueError("stt.input_device index must be >= 0")
@@ -580,7 +647,9 @@ def sanitize_editable_config_patch(patch: dict[str, Any]) -> dict[str, Any]:
                     else:
                         sec_clean[key] = stripped
                 else:
-                    raise ValueError("stt.input_device must be an integer index, device name, or null")
+                    raise ValueError(
+                        "stt.input_device must be an integer index, device name, or null"
+                    )
             elif section == "dispatcher" and key == "default_mode":
                 val = str(value).strip().upper()
                 if val not in {"SAFE_PASTE", "AUTO_SEND"}:
@@ -606,7 +675,9 @@ def sanitize_editable_config_patch(patch: dict[str, Any]) -> dict[str, Any]:
                     isinstance(k, str) and isinstance(v, str) for k, v in value.items()
                 ):
                     raise ValueError(f"desktop_commander.{key} must be a string-to-string mapping")
-                sec_clean[key] = {k.strip(): v.strip() for k, v in value.items() if k.strip() and v.strip()}
+                sec_clean[key] = {
+                    k.strip(): v.strip() for k, v in value.items() if k.strip() and v.strip()
+                }
             elif section == "ui" and key == "port":
                 port = int(value)
                 if not (1024 <= port <= 65535):
@@ -624,6 +695,42 @@ def sanitize_editable_config_patch(patch: dict[str, Any]) -> dict[str, Any]:
                 sec_clean[key] = mode_val
             elif section == "ui" and key == "workspace_dir":
                 sec_clean[key] = str(value).strip()
+            elif section == "ui" and key == "active_workspace_profile":
+                sec_clean[key] = str(value).strip()
+            elif section == "ui" and key == "workspace_profiles":
+                if not isinstance(value, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str) for k, v in value.items()
+                ):
+                    raise ValueError("ui.workspace_profiles must be a string-to-string mapping")
+                sec_clean[key] = {
+                    k.strip(): v.strip() for k, v in value.items() if k.strip() and v.strip()
+                }
+            elif section == "memory" and key == "enabled":
+                sec_clean[key] = bool(value)
+            elif section == "memory" and key == "max_context_chars":
+                mc = int(value)
+                if not (100 <= mc <= 2000):
+                    raise ValueError("memory.max_context_chars must be between 100 and 2000")
+                sec_clean[key] = mc
+            elif section == "call_mode" and key == "avatar_style":
+                style_val = str(value).strip().lower()
+                if style_val not in {"mascot", "orb", "pngtuber"}:
+                    raise ValueError(
+                        "call_mode.avatar_style must be 'mascot', 'orb', or 'pngtuber'"
+                    )
+                sec_clean[key] = style_val
+            elif section == "call_mode" and key == "barge_in_enabled":
+                sec_clean[key] = bool(value)
+            elif section == "call_mode" and key in {
+                "hands_free_silence_sec",
+                "hands_free_speech_threshold",
+                "hands_free_max_utterance_sec",
+                "barge_in_multiplier",
+            }:
+                fval = float(value)
+                if fval <= 0.0:
+                    raise ValueError(f"call_mode.{key} must be > 0")
+                sec_clean[key] = fval
             else:
                 sec_clean[key] = value
         if sec_clean:

@@ -112,7 +112,9 @@ def test_matches_window_list_avoids_browser_tab_false_positives() -> None:
     cfg = _make_config()
     leetcode_tab = WindowInfo(pid=40, process_name="chrome.exe", title="LeetCode - Google Chrome")
     codepen_tab = WindowInfo(pid=41, process_name="chrome.exe", title="CodePen - Google Chrome")
-    valorant_yt = WindowInfo(pid=42, process_name="chrome.exe", title="Valorant highlights - YouTube")
+    valorant_yt = WindowInfo(
+        pid=42, process_name="chrome.exe", title="Valorant highlights - YouTube"
+    )
     cs2_yt = WindowInfo(pid=43, process_name="chrome.exe", title="cs2 major finals - YouTube")
 
     assert matches_window_list(leetcode_tab, cfg.window_whitelist) is None

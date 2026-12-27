@@ -44,17 +44,33 @@ def list_models(
         items = data.get("data") if isinstance(data, dict) else None
         if not isinstance(items, list):
             return []
-        ids = [str(item["id"]).strip() for item in items if isinstance(item, dict) and item.get("id")]
+        ids = [
+            str(item["id"]).strip() for item in items if isinstance(item, dict) and item.get("id")
+        ]
         return sorted(dict.fromkeys(ids))
     except Exception as exc:
         logger.debug("Could not fetch LM Studio models from %s: %s", url, exc)
         return []
 
 
+def build_multimodal_user_content(
+    text: str,
+    image_data_urls: Sequence[str] = (),
+) -> str | list[dict[str, Any]]:
+    """Format user message content as plain string or OpenAI-compatible multimodal array."""
+    urls = [u for u in image_data_urls if u and u.startswith("data:image/")]
+    if not urls:
+        return text
+    parts: list[dict[str, Any]] = [{"type": "text", "text": text}]
+    for url in urls:
+        parts.append({"type": "image_url", "image_url": {"url": url}})
+    return parts
+
+
 def stream_chat_completion(
     base_url: str,
     model: str,
-    messages: Sequence[dict[str, str]],
+    messages: Sequence[dict[str, Any]],
     temperature: float = 0.4,
     max_tokens: int = 1024,
     reasoning_effort: str = "none",

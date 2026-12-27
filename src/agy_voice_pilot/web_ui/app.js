@@ -1,4 +1,4 @@
-/* agy-voice-pilot v0.3.0 — Offline Desktop Voice Chatbot Client */
+/* agy-voice-pilot v1.0.0 — Offline Desktop Voice Chatbot Client */
 
 (() => {
   "use strict";
@@ -23,6 +23,20 @@
     mcpEnabled: null,
     mcpBusy: false,
     pendingMcpRetry: null,
+    pendingConfirm: null,
+    workspaceProfiles: {},
+    activeWorkspaceProfile: "",
+    memories: [],
+    pendingAttachments: [],
+    lastVoiceMetric: null,
+    turnMetrics: [],
+    noiseFloorRms: 0,
+    effectiveThreshold: 0.025,
+    callViewActive: false,
+    avatarStyle: "mascot",
+    handsFree: false,
+    bargeIn: false,
+    avatarStates: { idle: false, blink: false, talk: false, think: false },
     ttsSpeaking: false,
     speakingMessageId: null,
     status: "IDLE",
@@ -33,6 +47,11 @@
     rmsHistory: new Array(32).fill(0),
     logs: [],
     audioDevices: [],
+    desktopApps: [],
+    paletteOpen: false,
+    paletteItems: [],
+    paletteSelectedIdx: 0,
+    activeReplayAudio: null,
     ws: null,
     reconnectTimer: null,
     countdownActive: false,
@@ -45,6 +64,8 @@
     appShell: $("appShell"),
     newChatBtn: $("newChatBtn"),
     sessionSearch: $("sessionSearch"),
+    workspaceProfileBar: $("workspaceProfileBar"),
+    workspaceProfileSelect: $("workspaceProfileSelect"),
     sessionList: $("sessionList"),
     macroPills: $("macroPills"),
     toggleSidebarBtn: $("toggleSidebarBtn"),
@@ -58,6 +79,8 @@
     refreshModelsBtn: $("refreshModelsBtn"),
     copyBridgeRulesBtn: $("copyBridgeRulesBtn"),
     copyBridgeRulesLabel: $("copyBridgeRulesLabel"),
+    callModeToggleBtn: $("callModeToggleBtn"),
+    callModeToggleLabel: $("callModeToggleLabel"),
     dispatchModeBtn: $("dispatchModeBtn"),
     dispatchModeLabel: $("dispatchModeLabel"),
     voiceGuardBtn: $("voiceGuardBtn"),
@@ -73,13 +96,61 @@
     closeDrawerBtn: $("closeDrawerBtn"),
     estopBtn: $("estopBtn"),
     detailText: $("detailText"),
+    guiProgressPill: $("guiProgressPill"),
+    guiProgressLabel: $("guiProgressLabel"),
+    guiProgressStopBtn: $("guiProgressStopBtn"),
     hotkeyHints: $("hotkeyHints"),
+    telemetryText: $("telemetryText"),
+    callNoiseMeter: $("callNoiseMeter"),
+    callNoiseLabel: $("callNoiseLabel"),
+    callNoiseFill: $("callNoiseFill"),
+    callNoiseThrMarker: $("callNoiseThrMarker"),
+    callConfirmCard: $("callConfirmCard"),
+    callConfirmText: $("callConfirmText"),
+    callConfirmRunBtn: $("callConfirmRunBtn"),
+    callConfirmChatBtn: $("callConfirmChatBtn"),
+    callConfirmCancelBtn: $("callConfirmCancelBtn"),
     chatStream: $("chatStream"),
+    callView: $("callView"),
+    composerWrap: $("composerWrap"),
+    callAvatarCanvas: $("callAvatarCanvas"),
+    pngtuberStage: $("pngtuberStage"),
+    pngtuberGlow: $("pngtuberGlow"),
+    pngtuberImg: $("pngtuberImg"),
+    pngtuberEmpty: $("pngtuberEmpty"),
+    openPngModalBtn: $("openPngModalBtn"),
+    emptyUploadPngBtn: $("emptyUploadPngBtn"),
+    callHandsFreePill: $("callHandsFreePill"),
+    callHandsFreeLabel: $("callHandsFreeLabel"),
+    callBargeInPill: $("callBargeInPill"),
+    callBargeInLabel: $("callBargeInLabel"),
+    callCountdownBanner: $("callCountdownBanner"),
+    callCountdownText: $("callCountdownText"),
+    callCancelCountdownBtn: $("callCancelCountdownBtn"),
+    subtitleUser: $("subtitleUser"),
+    subtitleAssistant: $("subtitleAssistant"),
+    dockMicBtn: $("dockMicBtn"),
+    dockHandsFreeBtn: $("dockHandsFreeBtn"),
+    dockTtsBtn: $("dockTtsBtn"),
+    dockChatBtn: $("dockChatBtn"),
+    dockEstopBtn: $("dockEstopBtn"),
+    pngModalBackdrop: $("pngModalBackdrop"),
+    pngtuberModal: $("pngtuberModal"),
+    closePngModalBtn: $("closePngModalBtn"),
     countdownBanner: $("countdownBanner"),
     countdownText: $("countdownText"),
     countdownFill: $("countdownFill"),
     cancelCountdownBtn: $("cancelCountdownBtn"),
     waveformCanvas: $("waveformCanvas"),
+    composerCard: $("composerCard"),
+    attachmentStrip: $("attachmentStrip"),
+    captureScreenBtn: $("captureScreenBtn"),
+    paletteBackdrop: $("paletteBackdrop"),
+    commandPaletteModal: $("commandPaletteModal"),
+    paletteInput: $("paletteInput"),
+    paletteList: $("paletteList"),
+    imageLightbox: $("imageLightbox"),
+    lightboxImg: $("lightboxImg"),
     micBtn: $("micBtn"),
     composerInput: $("composerInput"),
     stopTtsBtn: $("stopTtsBtn"),
@@ -87,8 +158,15 @@
     drawerBackdrop: $("drawerBackdrop"),
     sideDrawer: $("sideDrawer"),
     tabSettingsBtn: $("tabSettingsBtn"),
+    tabMemoryBtn: $("tabMemoryBtn"),
     tabLogsBtn: $("tabLogsBtn"),
     settingsForm: $("settingsForm"),
+    memoryPane: $("memoryPane"),
+    memoryCategorySelect: $("memoryCategorySelect"),
+    memoryPinCheck: $("memoryPinCheck"),
+    memoryContentInput: $("memoryContentInput"),
+    addMemoryBtn: $("addMemoryBtn"),
+    memoryList: $("memoryList"),
     logsPane: $("logsPane"),
     logLevelFilter: $("logLevelFilter"),
     logSearchInput: $("logSearchInput"),
@@ -104,6 +182,18 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => el.toast.classList.add("hidden"), 2600);
   }
+
+  const callStage =
+    typeof window.AgyCallStage === "function" && el.callAvatarCanvas
+      ? new window.AgyCallStage({
+          canvas: el.callAvatarCanvas,
+          pngStage: el.pngtuberStage,
+          pngImg: el.pngtuberImg,
+          pngGlow: el.pngtuberGlow,
+          pngEmpty: el.pngtuberEmpty,
+          token: TOKEN,
+        })
+      : null;
 
   async function apiFetch(path, options = {}) {
     const headers = Object.assign(
@@ -178,6 +268,11 @@
 
     const formatInline = (s) => {
       let safe = escapeHtml(s);
+      safe = safe.replace(
+        /!\[([^\]]*)\]\((\/api\/vision\/[A-Za-z0-9_\-]+)\)/g,
+        (_, alt, path) =>
+          `<img class="chat-screenshot" src="${path}?token=${encodeURIComponent(TOKEN)}" alt="${alt || "screenshot"}" />`
+      );
       safe = safe.replace(/`([^`]+)`/g, '<code class="inline-code">$1</code>');
       safe = safe.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
       safe = safe.replace(/\*([^*]+)\*/g, "<em>$1</em>");
@@ -303,12 +398,16 @@
     state.status = status;
     el.statusText.textContent = status;
     el.statusPill.setAttribute("data-status", status);
+    if (el.callView) el.callView.setAttribute("data-status", status);
+    if (callStage) callStage.setStatus(status);
     if (detail) el.detailText.textContent = detail;
     state.recording = status === "LISTENING";
     el.micBtn.classList.toggle("recording", state.recording);
+    if (el.dockMicBtn) el.dockMicBtn.classList.toggle("recording", state.recording);
     if (!state.recording) {
       state.rmsHistory.fill(0);
       drawWaveform();
+      if (callStage && !state.handsFree) callStage.setRmsLevel(0);
     }
   }
 
@@ -328,6 +427,47 @@
     el.voiceGuardBtn.classList.toggle("active", state.voiceGuard);
 
     el.autoReadBtn.classList.toggle("active", state.autoReadTts);
+    if (el.dockTtsBtn) {
+      el.dockTtsBtn.classList.toggle("active", state.autoReadTts);
+      el.dockTtsBtn.setAttribute("aria-pressed", String(state.autoReadTts));
+    }
+
+    if (el.callModeToggleBtn && el.callModeToggleLabel) {
+      el.callModeToggleBtn.classList.toggle("active", state.callViewActive);
+      el.callModeToggleBtn.setAttribute("aria-pressed", String(state.callViewActive));
+      el.callModeToggleLabel.textContent = state.callViewActive ? "Chat View" : "Call View";
+    }
+
+    if (el.callHandsFreePill && el.callHandsFreeLabel) {
+      el.callHandsFreePill.classList.toggle("active", state.handsFree);
+      el.callHandsFreePill.setAttribute("aria-pressed", String(state.handsFree));
+      el.callHandsFreeLabel.textContent = state.handsFree ? "Hands-Free: ON" : "Hands-Free: OFF";
+    }
+    if (el.dockHandsFreeBtn) {
+      el.dockHandsFreeBtn.classList.toggle("active", state.handsFree);
+      el.dockHandsFreeBtn.setAttribute("aria-pressed", String(state.handsFree));
+    }
+    if (el.callNoiseMeter) {
+      el.callNoiseMeter.classList.toggle("hidden", !state.handsFree);
+    }
+
+    if (el.callBargeInPill && el.callBargeInLabel) {
+      el.callBargeInPill.classList.toggle("active", state.bargeIn);
+      el.callBargeInPill.setAttribute("aria-pressed", String(state.bargeIn));
+      el.callBargeInLabel.textContent = state.bargeIn
+        ? "Barge-In (Headphones): ON"
+        : "Barge-In (Headphones): OFF";
+    }
+
+    for (const btn of document.querySelectorAll("[data-avatar-style]")) {
+      btn.classList.toggle("active", btn.getAttribute("data-avatar-style") === state.avatarStyle);
+    }
+    if (el.openPngModalBtn) {
+      el.openPngModalBtn.classList.toggle("hidden", state.avatarStyle !== "pngtuber");
+    }
+    if (callStage) {
+      callStage.setAvatarStyle(state.avatarStyle);
+    }
 
     if (el.mcpToggleBtn && el.mcpToggleLabel) {
       el.mcpToggleBtn.disabled = state.mcpBusy;
@@ -363,6 +503,35 @@
         '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">' +
         '<line x1="22" y1="2" x2="11" y2="13" />' +
         '<polygon points="22 2 15 22 11 13 2 9 22 2" /></svg><span>Send</span>';
+    }
+  }
+
+  function renderWorkspaceProfiles() {
+    if (!el.workspaceProfileBar || !el.workspaceProfileSelect) return;
+    const entries = Object.keys(state.workspaceProfiles || {});
+    el.workspaceProfileBar.classList.toggle("hidden", entries.length === 0);
+    el.workspaceProfileSelect.innerHTML = "";
+    for (const name of entries) {
+      const opt = document.createElement("option");
+      opt.value = name;
+      opt.textContent = `Workspace: ${name}`;
+      if (name === state.activeWorkspaceProfile) opt.selected = true;
+      el.workspaceProfileSelect.appendChild(opt);
+    }
+  }
+
+  async function switchWorkspaceProfile(name) {
+    if (!name) return;
+    try {
+      const data = await apiFetch("/api/workspace/profile", {
+        method: "POST",
+        body: JSON.stringify({ name }),
+      });
+      state.activeWorkspaceProfile = data.active_workspace_profile || name;
+      renderWorkspaceProfiles();
+      showToast(`Workspace -> ${state.activeWorkspaceProfile}`);
+    } catch (err) {
+      showToast(`Workspace switch failed: ${err.message}`);
     }
   }
 
@@ -515,6 +684,25 @@
       });
 
       actions.append(speakBtn, copyBtn, bridgeBtn);
+      if (msg.role === "user" && String(msg.source || "").includes("voice")) {
+        const replayId = msg.replay_id || msg._replayId;
+        if (replayId) {
+          const replayBtn = document.createElement("button");
+          replayBtn.type = "button";
+          replayBtn.className = "msg-action-btn";
+          replayBtn.textContent = "Replay my mic";
+          replayBtn.title = "Play back your original recorded microphone audio";
+          replayBtn.addEventListener("click", () => replayUserMic(replayId));
+          actions.append(replayBtn);
+        }
+        const glossBtn = document.createElement("button");
+        glossBtn.type = "button";
+        glossBtn.className = "msg-action-btn";
+        glossBtn.textContent = "+ Glossary";
+        glossBtn.title = "Correct a misheard technical term and add it to post_process.glossary";
+        glossBtn.addEventListener("click", () => correctAndAddGlossary(msg.content));
+        actions.append(glossBtn);
+      }
       header.appendChild(actions);
     }
 
@@ -534,6 +722,12 @@
     body.innerHTML =
       renderMarkdown(msg.content) + (isStreaming ? '<span class="streaming-cursor"></span>' : "");
     card.appendChild(body);
+    if (msg._telemetryLabel) {
+      const chip = document.createElement("div");
+      chip.className = "msg-telemetry-chip";
+      chip.textContent = msg._telemetryLabel;
+      card.appendChild(chip);
+    }
     return card;
   }
 
@@ -542,11 +736,13 @@
     if (!state.messages.length && !state.streaming) {
       el.chatStream.innerHTML = `
         <div class="chat-empty">
-          <h2>agy-voice-pilot v0.4.0</h2>
-          <p>Speak with local faster-whisper, stream from LM Studio, or bridge safely to Antigravity with OS-level 3-Layer Emergency Stop.</p>
+          <h2>agy-voice-pilot v1.0.0</h2>
+          <p>Speak with local faster-whisper, share your screen, stream from LM Studio, or bridge safely to Antigravity with OS-level 3-Layer Emergency Stop.</p>
           <div class="empty-shortcuts">
             <div><kbd>F9</kbd> Hold &amp; release to speak</div>
             <div><kbd>F12</kbd> Cut mic, TTS &amp; windows-mcp</div>
+            <div><kbd>Ctrl+K</kbd> Command Palette</div>
+            <div><kbd>Ctrl+Shift+C</kbd> Live Call Mode</div>
             <div><kbd>Ctrl+Alt+R</kbd> Read clipboard aloud</div>
             <div><kbd>Esc</kbd> Cancel 1.2s AUTO_SEND</div>
           </div>
@@ -600,7 +796,261 @@
       retryCard.append(txt, btn);
       el.chatStream.appendChild(retryCard);
     }
+    if (state.pendingConfirm && state.pendingConfirm.sessionId === state.activeSessionId) {
+      const c = state.pendingConfirm;
+      const card = document.createElement("div");
+      card.className = "confirm-card";
+      const txt = document.createElement("span");
+      txt.className = "confirm-text";
+      txt.textContent = `Confirm (${c.reason}): "${c.originalText}"`;
+      const acts = document.createElement("div");
+      acts.className = "confirm-actions";
+
+      const runBtn = document.createElement("button");
+      runBtn.type = "button";
+      runBtn.className = "btn btn-primary btn-xs";
+      runBtn.textContent = "Run Now";
+      runBtn.addEventListener("click", () => resolvePendingConfirm("run"));
+
+      const chatBtn = document.createElement("button");
+      chatBtn.type = "button";
+      chatBtn.className = "btn btn-ghost btn-xs";
+      chatBtn.textContent = "Send to Chat Instead";
+      chatBtn.addEventListener("click", () => resolvePendingConfirm("chat"));
+
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "btn btn-ghost btn-xs";
+      cancelBtn.textContent = "Cancel (Esc)";
+      cancelBtn.addEventListener("click", () => resolvePendingConfirm("cancel"));
+
+      acts.append(runBtn, chatBtn, cancelBtn);
+      card.append(txt, acts);
+      el.chatStream.appendChild(card);
+    }
     el.chatStream.scrollTop = el.chatStream.scrollHeight;
+    updateCallSubtitles();
+  }
+
+  function updateCallConfirmUI() {
+    if (!el.callConfirmCard || !el.callConfirmText) return;
+    if (state.pendingConfirm) {
+      el.callConfirmText.textContent = `Confirm (${state.pendingConfirm.reason}): "${state.pendingConfirm.originalText}"`;
+      el.callConfirmCard.classList.remove("hidden");
+    } else {
+      el.callConfirmCard.classList.add("hidden");
+    }
+  }
+
+  function resolvePendingConfirm(choice) {
+    const pending = state.pendingConfirm;
+    if (!pending) return;
+    state.pendingConfirm = null;
+    updateCallConfirmUI();
+    renderMessages();
+    wsSend({ action: "confirm_action", confirm_id: pending.confirmId, choice });
+  }
+
+  async function correctAndAddGlossary(defaultPhrase = "") {
+    const suggested = String(defaultPhrase || "").trim().slice(0, 60);
+    const term = window.prompt(
+      "Enter the exact spelling of the technical term to add to Whisper & LLM glossary:",
+      suggested
+    );
+    if (!term || !term.trim()) return;
+    try {
+      await apiFetch("/api/glossary/add", {
+        method: "POST",
+        body: JSON.stringify({ term: term.trim() }),
+      });
+      showToast(`Added "${term.trim()}" to glossary`);
+    } catch (err) {
+      showToast(`Glossary update failed: ${err.message}`);
+    }
+  }
+
+  function renderTelemetryPill() {
+    if (!el.telemetryText) return;
+    const latest = state.turnMetrics.length ? state.turnMetrics[state.turnMetrics.length - 1] : null;
+    const parts = [];
+    if (latest) {
+      if (latest.stt_ms) parts.push(`STT ${Math.round(latest.stt_ms)}ms`);
+      if (latest.post_process_ms) parts.push(`Clean ${Math.round(latest.post_process_ms)}ms`);
+      if (latest.llm_first_token_ms) parts.push(`TTFT ${Math.round(latest.llm_first_token_ms)}ms`);
+      if (latest.route_tier) parts.push(String(latest.route_tier));
+    }
+    parts.push(
+      `Noise ${state.noiseFloorRms.toFixed(3)} / Thr ${state.effectiveThreshold.toFixed(3)}`
+    );
+    el.telemetryText.textContent = parts.join(" · ");
+  }
+
+  function updateNoiseMeterUI(level) {
+    if (!el.callNoiseMeter || !state.handsFree) return;
+    if (el.callNoiseLabel) {
+      el.callNoiseLabel.textContent =
+        `Mic ${(level * 0.2).toFixed(3)} · Noise Floor ${state.noiseFloorRms.toFixed(3)} · Thr ${state.effectiveThreshold.toFixed(3)}`;
+    }
+    if (el.callNoiseFill) {
+      el.callNoiseFill.style.width = `${Math.max(0, Math.min(100, level * 100)).toFixed(1)}%`;
+    }
+    if (el.callNoiseThrMarker) {
+      const thrPct = Math.max(4, Math.min(96, state.effectiveThreshold * 500));
+      el.callNoiseThrMarker.style.left = `${thrPct.toFixed(1)}%`;
+    }
+  }
+
+  function updateCallSubtitles() {
+    if (!el.subtitleUser || !el.subtitleAssistant) return;
+    let lastUser = "";
+    let lastAssistant = "";
+    for (let i = state.messages.length - 1; i >= 0; i--) {
+      const m = state.messages[i];
+      if (!lastUser && m.role === "user") lastUser = m.content;
+      if (!lastAssistant && m.role === "assistant") lastAssistant = m.content;
+      if (lastUser && lastAssistant) break;
+    }
+    if (state.streaming && state.streamBuffer) {
+      lastAssistant = state.streamBuffer;
+    }
+    el.subtitleUser.textContent = lastUser ? `You: ${lastUser.slice(0, 160)}` : "";
+    const cleanAssistant = lastAssistant.replace(/```[\s\S]*?```/g, "[code on screen]").trim();
+    el.subtitleAssistant.textContent =
+      cleanAssistant.slice(-240) || "Hold F9 or enable Hands-Free to talk live...";
+  }
+
+  function setCallView(active) {
+    state.callViewActive = Boolean(active);
+    if (el.chatStream) el.chatStream.classList.toggle("hidden", state.callViewActive);
+    if (el.composerWrap) el.composerWrap.classList.toggle("hidden", state.callViewActive);
+    if (el.callView) el.callView.classList.toggle("hidden", !state.callViewActive);
+    if (callStage) callStage.setActive(state.callViewActive);
+    updateCallSubtitles();
+    applyControlsUI();
+  }
+
+  async function refreshAvatarStatus() {
+    try {
+      const data = await apiFetch("/api/avatar/status");
+      state.avatarStates = data.states || state.avatarStates;
+      if (callStage) callStage.setAvatarStatus(state.avatarStates);
+      renderAvatarModalThumbs();
+    } catch (_) {}
+  }
+
+  function renderAvatarModalThumbs() {
+    const map = [
+      ["idle", "thumbIdle", "phIdle"],
+      ["blink", "thumbBlink", "phBlink"],
+      ["talk", "thumbTalk", "phTalk"],
+      ["think", "thumbThink", "phThink"],
+    ];
+    const ver = Date.now();
+    for (const [key, imgId, phId] of map) {
+      const img = $(imgId);
+      const ph = $(phId);
+      if (!img || !ph) continue;
+      if (state.avatarStates[key]) {
+        img.src = `/api/avatar/${key}?token=${encodeURIComponent(TOKEN)}&v=${ver}`;
+        img.classList.remove("hidden");
+        ph.classList.add("hidden");
+      } else {
+        img.classList.add("hidden");
+        ph.classList.remove("hidden");
+      }
+    }
+  }
+
+  function openPngModal() {
+    if (el.pngModalBackdrop) el.pngModalBackdrop.classList.remove("hidden");
+    if (el.pngtuberModal) el.pngtuberModal.classList.remove("hidden");
+    refreshAvatarStatus();
+  }
+
+  function closePngModal() {
+    if (el.pngModalBackdrop) el.pngModalBackdrop.classList.add("hidden");
+    if (el.pngtuberModal) el.pngtuberModal.classList.add("hidden");
+  }
+
+  async function uploadAvatarFile(slotState, file) {
+    if (!file) return;
+    if (file.size > 5 * 1024 * 1024) {
+      showToast("Image exceeds 5 MB limit");
+      return;
+    }
+    try {
+      const resp = await fetch(`/api/avatar/${encodeURIComponent(slotState)}`, {
+        method: "POST",
+        headers: {
+          "X-Agy-Token": TOKEN,
+          "Content-Type": file.type || "application/octet-stream",
+        },
+        body: file,
+      });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        throw new Error(err.detail || resp.statusText);
+      }
+      await refreshAvatarStatus();
+      showToast(`Uploaded ${slotState} sprite`);
+    } catch (err) {
+      showToast(`Upload failed: ${err.message}`);
+    }
+  }
+
+  async function clearAvatarSlot(slotState) {
+    try {
+      await apiFetch(`/api/avatar/${encodeURIComponent(slotState)}`, { method: "DELETE" });
+      await refreshAvatarStatus();
+      showToast(`Cleared ${slotState} sprite`);
+    } catch (err) {
+      showToast(`Clear failed: ${err.message}`);
+    }
+  }
+
+  async function toggleHandsFree(desired = null) {
+    try {
+      const next = desired === null ? !state.handsFree : Boolean(desired);
+      const data = await apiFetch("/api/call/hands-free", {
+        method: "POST",
+        body: JSON.stringify({ enabled: next }),
+      });
+      state.handsFree = Boolean(data.hands_free);
+      state.bargeIn = Boolean(data.barge_in);
+      applyControlsUI();
+      showToast(state.handsFree ? "Hands-Free Call ON" : "Hands-Free Call OFF");
+    } catch (err) {
+      showToast(`Hands-Free error: ${err.message}`);
+    }
+  }
+
+  async function toggleBargeIn() {
+    try {
+      const data = await apiFetch("/api/call/hands-free", {
+        method: "POST",
+        body: JSON.stringify({ barge_in: !state.bargeIn }),
+      });
+      state.bargeIn = Boolean(data.barge_in);
+      applyControlsUI();
+      showToast(
+        state.bargeIn
+          ? "Barge-In ON (use headphones to avoid echo)"
+          : "Barge-In OFF (echo-safe mode)"
+      );
+    } catch (err) {
+      showToast(`Barge-In error: ${err.message}`);
+    }
+  }
+
+  async function selectAvatarStyle(style) {
+    state.avatarStyle = style;
+    applyControlsUI();
+    try {
+      await apiFetch("/api/config", {
+        method: "PATCH",
+        body: JSON.stringify({ patch: { call_mode: { avatar_style: style } } }),
+      });
+    } catch (_) {}
   }
 
   function updateStreamingCard() {
@@ -614,6 +1064,7 @@
       body.innerHTML = renderMarkdown(state.streamBuffer) + '<span class="streaming-cursor"></span>';
     }
     el.chatStream.scrollTop = el.chatStream.scrollHeight;
+    updateCallSubtitles();
   }
 
   function renderLogs() {
@@ -739,18 +1190,90 @@
     }
   }
 
+  function renderAttachments() {
+    if (!el.attachmentStrip) return;
+    el.attachmentStrip.innerHTML = "";
+    el.attachmentStrip.classList.toggle("hidden", state.pendingAttachments.length === 0);
+    for (const att of state.pendingAttachments) {
+      const chip = document.createElement("div");
+      chip.className = "attachment-chip";
+      const thumb = document.createElement("img");
+      thumb.src = `/api/vision/${encodeURIComponent(att.capture_id)}?token=${encodeURIComponent(TOKEN)}`;
+      thumb.alt = att.window_title || "screenshot";
+      const lbl = document.createElement("span");
+      lbl.textContent = (att.window_title || "Screenshot").slice(0, 22);
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "attachment-remove";
+      rm.textContent = "×";
+      rm.setAttribute("aria-label", "Remove screenshot");
+      rm.addEventListener("click", () => {
+        state.pendingAttachments = state.pendingAttachments.filter((a) => a.capture_id !== att.capture_id);
+        renderAttachments();
+      });
+      chip.append(thumb, lbl, rm);
+      el.attachmentStrip.appendChild(chip);
+    }
+  }
+
+  async function captureScreenForComposer(mode = "active_window") {
+    try {
+      const data = await apiFetch("/api/vision/capture", {
+        method: "POST",
+        body: JSON.stringify({ mode }),
+      });
+      state.pendingAttachments.push(data);
+      renderAttachments();
+      showToast(`Captured: ${data.window_title || mode} (${data.width}×${data.height})`);
+    } catch (err) {
+      showToast(`Capture failed: ${err.message}`);
+    }
+  }
+
+  async function uploadImageBlobForComposer(file) {
+    if (!file) return;
+    if (file.size > 8 * 1024 * 1024) {
+      showToast("Image exceeds 8 MB limit");
+      return;
+    }
+    try {
+      const resp = await fetch("/api/vision/upload", {
+        method: "POST",
+        headers: {
+          "X-Agy-Token": TOKEN,
+          "Content-Type": file.type || "application/octet-stream",
+        },
+        body: file,
+      });
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        throw new Error(err.detail || resp.statusText);
+      }
+      const data = await resp.json();
+      state.pendingAttachments.push(data);
+      renderAttachments();
+      showToast("Attached screenshot");
+    } catch (err) {
+      showToast(`Image upload failed: ${err.message}`);
+    }
+  }
+
   async function sendMessage() {
     const content = el.composerInput.value.trim();
-    if (!content || !state.activeSessionId) return;
+    const imageIds = state.pendingAttachments.map((a) => a.capture_id);
+    if ((!content && imageIds.length === 0) || !state.activeSessionId) return;
     el.composerInput.value = "";
+    state.pendingAttachments = [];
+    renderAttachments();
     autoResizeComposer();
     await apiFetch(`/api/sessions/${encodeURIComponent(state.activeSessionId)}/messages`, {
       method: "POST",
       body: JSON.stringify({
-        content,
+        content: content || "Analyze this screenshot.",
         engine: state.engine,
         model: state.activeModel,
-        source: "text",
+        source: imageIds.length ? "vision" : "text",
+        image_ids: imageIds,
       }),
     });
   }
@@ -819,9 +1342,19 @@
     el.sideDrawer.classList.remove("hidden");
     switchDrawerTab(tab);
     await loadSettingsIntoForm();
+    try {
+      const mData = await apiFetch("/api/metrics");
+      state.turnMetrics = mData.turns || [];
+      if (typeof mData.noise_floor_rms === "number") state.noiseFloorRms = mData.noise_floor_rms;
+      if (typeof mData.effective_threshold === "number") {
+        state.effectiveThreshold = mData.effective_threshold;
+      }
+      renderTelemetryPill();
+    } catch (_) {}
     const logData = await apiFetch("/api/logs?tail=250");
     state.logs = logData.lines || [];
     renderLogs();
+    loadMemories().catch(() => {});
   }
 
   function closeDrawer() {
@@ -831,12 +1364,102 @@
 
   function switchDrawerTab(tab) {
     const isSettings = tab === "settings";
+    const isMemory = tab === "memory";
+    const isLogs = tab === "logs";
     el.tabSettingsBtn.classList.toggle("active", isSettings);
     el.tabSettingsBtn.setAttribute("aria-selected", String(isSettings));
-    el.tabLogsBtn.classList.toggle("active", !isSettings);
-    el.tabLogsBtn.setAttribute("aria-selected", String(!isSettings));
+    if (el.tabMemoryBtn) {
+      el.tabMemoryBtn.classList.toggle("active", isMemory);
+      el.tabMemoryBtn.setAttribute("aria-selected", String(isMemory));
+    }
+    el.tabLogsBtn.classList.toggle("active", isLogs);
+    el.tabLogsBtn.setAttribute("aria-selected", String(isLogs));
     el.settingsForm.classList.toggle("hidden", !isSettings);
-    el.logsPane.classList.toggle("hidden", isSettings);
+    if (el.memoryPane) el.memoryPane.classList.toggle("hidden", !isMemory);
+    el.logsPane.classList.toggle("hidden", !isLogs);
+    if (isMemory) loadMemories().catch(() => {});
+  }
+
+  async function loadMemories() {
+    if (!el.memoryList) return;
+    const data = await apiFetch("/api/memories");
+    state.memories = data.memories || [];
+    renderMemories();
+  }
+
+  function renderMemories() {
+    if (!el.memoryList) return;
+    el.memoryList.innerHTML = "";
+    if (!state.memories.length) {
+      el.memoryList.innerHTML =
+        '<div style="font-size:12px;color:var(--text-muted);padding:8px 2px;">No memories saved yet. Say "nhớ giúp tôi là..." or add one above.</div>';
+      return;
+    }
+    for (const mem of state.memories) {
+      const card = document.createElement("div");
+      card.className = "memory-item" + (mem.pinned ? " pinned" : "");
+
+      const head = document.createElement("div");
+      head.className = "memory-item-head";
+      const cat = document.createElement("span");
+      cat.className = "memory-cat";
+      cat.textContent = mem.category + (mem.pinned ? " · pinned" : "");
+
+      const actions = document.createElement("div");
+      actions.className = "memory-actions";
+
+      const pinBtn = document.createElement("button");
+      pinBtn.type = "button";
+      pinBtn.className = "btn btn-ghost btn-xs";
+      pinBtn.textContent = mem.pinned ? "Unpin" : "Pin";
+      pinBtn.addEventListener("click", async () => {
+        await apiFetch(`/api/memories/${mem.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ pinned: !mem.pinned }),
+        });
+        await loadMemories();
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-ghost btn-xs";
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", async () => {
+        await apiFetch(`/api/memories/${mem.id}`, { method: "DELETE" });
+        await loadMemories();
+      });
+
+      actions.appendChild(pinBtn);
+      actions.appendChild(delBtn);
+      head.appendChild(cat);
+      head.appendChild(actions);
+
+      const body = document.createElement("div");
+      body.className = "memory-content";
+      body.textContent = mem.content;
+
+      card.appendChild(head);
+      card.appendChild(body);
+      el.memoryList.appendChild(card);
+    }
+  }
+
+  async function addMemoryFromUI() {
+    if (!el.memoryContentInput) return;
+    const text = el.memoryContentInput.value.trim();
+    if (!text) return;
+    await apiFetch("/api/memories", {
+      method: "POST",
+      body: JSON.stringify({
+        content: text,
+        category: el.memoryCategorySelect ? el.memoryCategorySelect.value : "preference",
+        pinned: el.memoryPinCheck ? el.memoryPinCheck.checked : false,
+      }),
+    });
+    el.memoryContentInput.value = "";
+    if (el.memoryPinCheck) el.memoryPinCheck.checked = false;
+    await loadMemories();
+    showToast("Saved to Companion Memory");
   }
 
   async function loadAudioDevices(selectedOverride = undefined) {
@@ -883,6 +1506,14 @@
     $("cfgDispatchMode").value = cfg.dispatcher.default_mode || "SAFE_PASTE";
     $("cfgAntigravityMode").value = (cfg.ui && cfg.ui.antigravity_mode) || "cli";
     $("cfgWorkspaceDir").value = (cfg.ui && cfg.ui.workspace_dir) || "";
+    if ($("cfgWorkspaceProfiles")) {
+      $("cfgWorkspaceProfiles").value = Object.entries((cfg.ui && cfg.ui.workspace_profiles) || {})
+        .map(([k, v]) => `${k} = ${v}`)
+        .join("\n");
+    }
+    if ($("cfgMemoryEnabled")) {
+      $("cfgMemoryEnabled").checked = !(cfg.memory && cfg.memory.enabled === false);
+    }
     await loadAudioDevices(cfg.stt ? cfg.stt.input_device : null);
     $("cfgPostEnabled").checked = Boolean(cfg.post_process.enabled);
     $("cfgBaseUrl").value = cfg.post_process.base_url || "";
@@ -945,6 +1576,10 @@
       ui: {
         antigravity_mode: $("cfgAntigravityMode").value,
         workspace_dir: $("cfgWorkspaceDir").value.trim(),
+        workspace_profiles: parseKeyValueLines($("cfgWorkspaceProfiles") ? $("cfgWorkspaceProfiles").value : ""),
+      },
+      memory: {
+        enabled: $("cfgMemoryEnabled") ? $("cfgMemoryEnabled").checked : true,
       },
       post_process: {
         enabled: $("cfgPostEnabled").checked,
@@ -1007,11 +1642,21 @@
           state.voiceGuard = Boolean(msg.voice_guard);
           state.autoReadTts = Boolean(msg.auto_read_tts);
           if (typeof msg.mcp_enabled === "boolean") state.mcpEnabled = msg.mcp_enabled;
+          if (typeof msg.hands_free === "boolean") state.handsFree = msg.hands_free;
+          if (typeof msg.barge_in === "boolean") state.bargeIn = msg.barge_in;
+          if (msg.avatar_style) state.avatarStyle = msg.avatar_style;
           state.ttsSpeaking = Boolean(msg.tts_speaking);
           state.engine = msg.engine || state.engine;
           state.antigravityMode = msg.antigravity_mode || state.antigravityMode;
           state.antigravityCliAvailable = Boolean(msg.antigravity_cli_available);
           state.antigravityCliName = msg.antigravity_cli_name || "";
+          if (msg.workspace_profiles && typeof msg.workspace_profiles === "object") {
+            state.workspaceProfiles = msg.workspace_profiles;
+          }
+          if (typeof msg.active_workspace_profile === "string") {
+            state.activeWorkspaceProfile = msg.active_workspace_profile;
+          }
+          renderWorkspaceProfiles();
           state.activeModel = msg.active_model || state.activeModel;
           if (Array.isArray(msg.models) && msg.models.length) state.models = msg.models;
           if (msg.hotkeys) {
@@ -1029,8 +1674,87 @@
           applyStatus(msg.status, msg.detail);
           break;
 
-        case "rms_level":
-          pushRms(Number(msg.level) || 0);
+        case "rms_level": {
+          const lv = Number(msg.level) || 0;
+          if (typeof msg.noise_floor_rms === "number") state.noiseFloorRms = msg.noise_floor_rms;
+          if (typeof msg.effective_threshold === "number") {
+            state.effectiveThreshold = msg.effective_threshold;
+          }
+          pushRms(lv);
+          if (callStage) callStage.setRmsLevel(lv);
+          updateNoiseMeterUI(lv);
+          break;
+        }
+
+        case "toast":
+          if (msg.message) showToast(msg.message);
+          break;
+
+        case "toggle_call_mode":
+          setCallView(!state.callViewActive);
+          break;
+
+        case "gui_progress":
+          if (el.guiProgressPill && el.guiProgressLabel) {
+            el.guiProgressPill.classList.toggle("hidden", !msg.active);
+            if (msg.label) el.guiProgressLabel.textContent = msg.label;
+          }
+          if (callStage) {
+            callStage.setExpression(msg.active ? "focused" : "happy", msg.active ? 30 : 2.2);
+          }
+          break;
+
+        case "transcript_preview":
+          state.lastVoiceMetric = {
+            stt_ms: msg.stt_ms || 0,
+            post_process_ms: msg.post_process_ms || 0,
+            route_tier: msg.route_tier || "chat",
+            replay_id: msg.replay_id || "",
+          };
+          break;
+
+        case "turn_metric":
+          if (msg.metric) {
+            state.turnMetrics.push(msg.metric);
+            if (state.turnMetrics.length > 30) state.turnMetrics.shift();
+            renderTelemetryPill();
+          }
+          break;
+
+        case "confirm_required":
+          state.pendingConfirm = {
+            confirmId: msg.confirm_id,
+            sessionId: msg.session_id,
+            originalText: msg.original_text || "",
+            reason: msg.reason || "confirm",
+            confidence: msg.confidence || 0,
+          };
+          if (callStage) callStage.setExpression("alert", 8);
+          updateCallConfirmUI();
+          renderMessages();
+          break;
+
+        case "confirm_resolved":
+          if (state.pendingConfirm && state.pendingConfirm.confirmId === msg.confirm_id) {
+            state.pendingConfirm = null;
+            updateCallConfirmUI();
+            renderMessages();
+          }
+          break;
+
+        case "tts_level":
+          if (callStage) callStage.setTtsLevel(Number(msg.level) || 0);
+          break;
+
+        case "call_state":
+          if (typeof msg.hands_free === "boolean") state.handsFree = msg.hands_free;
+          if (typeof msg.barge_in === "boolean") state.bargeIn = msg.barge_in;
+          if (msg.avatar_style) state.avatarStyle = msg.avatar_style;
+          applyControlsUI();
+          break;
+
+        case "avatar_updated":
+          refreshAvatarStatus();
           break;
 
         case "countdown":
@@ -1041,9 +1765,14 @@
             el.countdownText.textContent = `[Esc cancel ${msg.remaining.toFixed(1)}s] ${preview}`;
             el.countdownFill.style.width = `${pct}%`;
             el.countdownBanner.classList.remove("hidden");
+            if (el.callCountdownBanner && el.callCountdownText) {
+              el.callCountdownText.textContent = `[Esc cancel ${msg.remaining.toFixed(1)}s] ${preview}`;
+              el.callCountdownBanner.classList.remove("hidden");
+            }
           } else {
             state.countdownActive = false;
             el.countdownBanner.classList.add("hidden");
+            if (el.callCountdownBanner) el.callCountdownBanner.classList.add("hidden");
           }
           break;
 
@@ -1093,8 +1822,16 @@
 
         case "emergency_stop":
           state.streaming = false;
+          state.handsFree = false;
           state.countdownActive = false;
           el.countdownBanner.classList.add("hidden");
+          if (el.callCountdownBanner) el.callCountdownBanner.classList.add("hidden");
+          if (callStage) {
+            callStage.setRmsLevel(0);
+            callStage.setTtsLevel(0);
+            callStage.setExpression("alert", 4);
+          }
+          applyControlsUI();
           updateSendButtonUI();
           showToast(`Emergency Stop (${msg.source}) — ${msg.elapsed_ms}ms`);
           break;
@@ -1114,7 +1851,21 @@
         case "chat_message":
           if (msg.session_id === state.activeSessionId && msg.message) {
             if (!state.messages.some((m) => m.id === msg.message.id)) {
-              state.messages.push(msg.message);
+              const incoming = Object.assign({}, msg.message);
+              if (incoming.role === "user" && state.lastVoiceMetric) {
+                const m = state.lastVoiceMetric;
+                const pieces = [];
+                if (m.stt_ms > 0) pieces.push(`STT ${Math.round(m.stt_ms)}ms`);
+                if (m.post_process_ms > 0) pieces.push(`Clean ${Math.round(m.post_process_ms)}ms`);
+                if (m.route_tier) pieces.push(m.route_tier);
+                if (pieces.length) incoming._telemetryLabel = pieces.join(" · ");
+                if (!incoming.replay_id && m.replay_id) incoming._replayId = m.replay_id;
+                state.lastVoiceMetric = null;
+              }
+              if (incoming.source === "desktop_commander" && callStage) {
+                callStage.setExpression("happy", 2.2);
+              }
+              state.messages.push(incoming);
               renderMessages();
             }
           }
@@ -1146,6 +1897,9 @@
             if (msg.message && !state.messages.some((m) => m.id === msg.message.id)) {
               state.messages.push(msg.message);
             }
+            if (callStage && !msg.cancelled && !msg.error) {
+              callStage.setExpression("happy", 2.4);
+            }
             updateSendButtonUI();
             renderMessages();
           }
@@ -1154,6 +1908,12 @@
         case "session_updated":
         case "session_deleted":
           loadSessions(el.sessionSearch.value).catch(() => {});
+          break;
+
+        case "memories_updated":
+          if (el.memoryPane && !el.memoryPane.classList.contains("hidden")) {
+            loadMemories().catch(() => {});
+          }
           break;
 
         case "log_line":
@@ -1182,6 +1942,11 @@
     searchTimer = setTimeout(() => loadSessions(el.sessionSearch.value), 180);
   });
 
+  if (el.workspaceProfileSelect) {
+    el.workspaceProfileSelect.addEventListener("change", () =>
+      switchWorkspaceProfile(el.workspaceProfileSelect.value)
+    );
+  }
   el.engineLmBtn.addEventListener("click", () => {
     state.engine = "lm_studio";
     applyControlsUI();
@@ -1223,6 +1988,59 @@
   el.dispatchModeBtn.addEventListener("click", () => wsSend({ action: "toggle_mode" }));
   el.voiceGuardBtn.addEventListener("click", () => wsSend({ action: "toggle_voice_guard" }));
   el.autoReadBtn.addEventListener("click", () => wsSend({ action: "toggle_auto_read" }));
+  if (el.callModeToggleBtn) {
+    el.callModeToggleBtn.addEventListener("click", () => setCallView(!state.callViewActive));
+  }
+  if (el.dockChatBtn) {
+    el.dockChatBtn.addEventListener("click", () => setCallView(false));
+  }
+  if (el.dockTtsBtn) {
+    el.dockTtsBtn.addEventListener("click", () => wsSend({ action: "toggle_auto_read" }));
+  }
+  if (el.dockEstopBtn) {
+    el.dockEstopBtn.addEventListener("click", () => wsSend({ action: "emergency_stop" }));
+  }
+  if (el.dockHandsFreeBtn) {
+    el.dockHandsFreeBtn.addEventListener("click", () => toggleHandsFree());
+  }
+  if (el.callHandsFreePill) {
+    el.callHandsFreePill.addEventListener("click", () => toggleHandsFree());
+  }
+  if (el.callBargeInPill) {
+    el.callBargeInPill.addEventListener("click", () => toggleBargeIn());
+  }
+  if (el.callCancelCountdownBtn) {
+    el.callCancelCountdownBtn.addEventListener("click", () => wsSend({ action: "cancel_countdown" }));
+  }
+  if (el.callConfirmRunBtn) {
+    el.callConfirmRunBtn.addEventListener("click", () => resolvePendingConfirm("run"));
+  }
+  if (el.callConfirmChatBtn) {
+    el.callConfirmChatBtn.addEventListener("click", () => resolvePendingConfirm("chat"));
+  }
+  if (el.callConfirmCancelBtn) {
+    el.callConfirmCancelBtn.addEventListener("click", () => resolvePendingConfirm("cancel"));
+  }
+  if (el.guiProgressStopBtn) {
+    el.guiProgressStopBtn.addEventListener("click", () => cancelGeneration().catch(() => {}));
+  }
+  for (const btn of document.querySelectorAll("[data-avatar-style]")) {
+    btn.addEventListener("click", () => selectAvatarStyle(btn.getAttribute("data-avatar-style")));
+  }
+  if (el.openPngModalBtn) el.openPngModalBtn.addEventListener("click", openPngModal);
+  if (el.emptyUploadPngBtn) el.emptyUploadPngBtn.addEventListener("click", openPngModal);
+  if (el.closePngModalBtn) el.closePngModalBtn.addEventListener("click", closePngModal);
+  if (el.pngModalBackdrop) el.pngModalBackdrop.addEventListener("click", closePngModal);
+  for (const input of document.querySelectorAll(".avatar-file-input")) {
+    input.addEventListener("change", (e) => {
+      const file = e.target.files && e.target.files[0];
+      uploadAvatarFile(input.getAttribute("data-state"), file);
+      e.target.value = "";
+    });
+  }
+  for (const btn of document.querySelectorAll(".avatar-clear-btn")) {
+    btn.addEventListener("click", () => clearAvatarSlot(btn.getAttribute("data-state")));
+  }
   if (el.mcpToggleBtn) {
     el.mcpToggleBtn.addEventListener("click", toggleMcpServer);
   }
@@ -1231,28 +2049,33 @@
   el.cancelCountdownBtn.addEventListener("click", () => wsSend({ action: "cancel_countdown" }));
 
   // Mic supports both click-to-toggle and hold-to-speak (>280ms press)
-  let micPressAt = 0;
-  let micStartedOnDown = false;
-  el.micBtn.addEventListener("pointerdown", () => {
-    micPressAt = Date.now();
-    if (!state.recording) {
-      micStartedOnDown = true;
-      wsSend({ action: "start_recording" });
-    } else {
-      micStartedOnDown = false;
-    }
-  });
-  el.micBtn.addEventListener("pointerup", () => {
-    const heldMs = Date.now() - micPressAt;
-    if (micStartedOnDown) {
-      if (heldMs >= 280) {
+  function wireMicButton(btn) {
+    if (!btn) return;
+    let pressAt = 0;
+    let startedOnDown = false;
+    btn.addEventListener("pointerdown", () => {
+      pressAt = Date.now();
+      if (!state.recording) {
+        startedOnDown = true;
+        wsSend({ action: "start_recording" });
+      } else {
+        startedOnDown = false;
+      }
+    });
+    btn.addEventListener("pointerup", () => {
+      const heldMs = Date.now() - pressAt;
+      if (startedOnDown) {
+        if (heldMs >= 280) {
+          wsSend({ action: "stop_recording" });
+        }
+      } else if (state.recording) {
         wsSend({ action: "stop_recording" });
       }
-    } else if (state.recording) {
-      wsSend({ action: "stop_recording" });
-    }
-    micStartedOnDown = false;
-  });
+      startedOnDown = false;
+    });
+  }
+  wireMicButton(el.micBtn);
+  wireMicButton(el.dockMicBtn);
 
   el.sendBtn.addEventListener("click", () => {
     if (state.streaming) {
@@ -1272,8 +2095,14 @@
     }
   });
 
-  // Delegated Copy button for rendered code blocks
+  // Delegated Copy button for rendered code blocks + Click-to-zoom screenshots
   el.chatStream.addEventListener("click", async (e) => {
+    const img = e.target.closest(".chat-screenshot");
+    if (img && el.imageLightbox && el.lightboxImg) {
+      el.lightboxImg.src = img.src;
+      el.imageLightbox.classList.remove("hidden");
+      return;
+    }
     const btn = e.target.closest(".copy-code-btn");
     if (!btn) return;
     try {
@@ -1283,12 +2112,55 @@
     } catch (_) {}
   });
 
+  if (el.imageLightbox) {
+    el.imageLightbox.addEventListener("click", () => el.imageLightbox.classList.add("hidden"));
+  }
+  if (el.captureScreenBtn) {
+    el.captureScreenBtn.addEventListener("click", () => captureScreenForComposer("active_window"));
+  }
+  el.composerInput.addEventListener("paste", (e) => {
+    const items = e.clipboardData && e.clipboardData.items;
+    if (!items) return;
+    for (const item of items) {
+      if (item.type && item.type.startsWith("image/")) {
+        e.preventDefault();
+        uploadImageBlobForComposer(item.getAsFile());
+        break;
+      }
+    }
+  });
+  if (el.composerCard) {
+    el.composerCard.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      el.composerCard.classList.add("drag-over");
+    });
+    el.composerCard.addEventListener("dragleave", () => el.composerCard.classList.remove("drag-over"));
+    el.composerCard.addEventListener("drop", (e) => {
+      e.preventDefault();
+      el.composerCard.classList.remove("drag-over");
+      const files = e.dataTransfer && e.dataTransfer.files;
+      if (files && files[0] && files[0].type.startsWith("image/")) {
+        uploadImageBlobForComposer(files[0]);
+      }
+    });
+  }
+
   // Drawer controls
   el.openDrawerBtn.addEventListener("click", () => openDrawer("settings"));
   el.closeDrawerBtn.addEventListener("click", closeDrawer);
   el.drawerBackdrop.addEventListener("click", closeDrawer);
   el.tabSettingsBtn.addEventListener("click", () => switchDrawerTab("settings"));
+  if (el.tabMemoryBtn) el.tabMemoryBtn.addEventListener("click", () => switchDrawerTab("memory"));
   el.tabLogsBtn.addEventListener("click", () => switchDrawerTab("logs"));
+  if (el.addMemoryBtn) el.addMemoryBtn.addEventListener("click", () => addMemoryFromUI().catch((err) => showToast(err.message)));
+  if (el.memoryContentInput) {
+    el.memoryContentInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        addMemoryFromUI().catch((err) => showToast(err.message));
+      }
+    });
+  }
   el.settingsForm.addEventListener("submit", saveSettings);
   el.logLevelFilter.addEventListener("change", renderLogs);
   el.logSearchInput.addEventListener("input", renderLogs);
@@ -1297,11 +2169,222 @@
     renderLogs();
   });
 
+  // ---- Audio Replay & Ctrl+K Command Palette ----
+
+  function replayUserMic(replayId) {
+    if (!replayId) return;
+    try {
+      if (state.activeReplayAudio) {
+        state.activeReplayAudio.pause();
+        state.activeReplayAudio = null;
+      }
+      const audio = new Audio(
+        `/api/audio/replay/${encodeURIComponent(replayId)}?token=${encodeURIComponent(TOKEN)}`
+      );
+      state.activeReplayAudio = audio;
+      audio.play().catch((err) => showToast(`Replay failed: ${err.message}`));
+    } catch (err) {
+      showToast(`Replay error: ${err.message}`);
+    }
+  }
+
+  function fuzzyScore(query, target) {
+    const q = String(query || "").trim().toLowerCase();
+    const t = String(target || "").toLowerCase();
+    if (!q) return 1;
+    if (t.includes(q)) return 100 - t.indexOf(q);
+    let qi = 0;
+    let score = 0;
+    for (let ti = 0; ti < t.length && qi < q.length; ti++) {
+      if (t[ti] === q[qi]) {
+        qi++;
+        score += 2;
+      }
+    }
+    return qi === q.length ? score : 0;
+  }
+
+  function buildPaletteItems() {
+    const items = [
+      { group: "Action", label: state.callViewActive ? "Switch to Chat View (Ctrl+Shift+C)" : "Switch to Call Mode (Ctrl+Shift+C)", run: () => setCallView(!state.callViewActive) },
+      { group: "Action", label: "Capture Active Window Screenshot", run: () => captureScreenForComposer("active_window") },
+      { group: "Action", label: "Capture Primary Monitor Screenshot", run: () => captureScreenForComposer("primary_monitor") },
+      { group: "Action", label: state.handsFree ? "Disable Hands-Free Call" : "Enable Hands-Free Call", run: () => toggleHandsFree() },
+      { group: "Action", label: state.mcpEnabled ? "Disable windows-mcp" : "Enable windows-mcp", run: () => toggleMcpServer() },
+      { group: "Action", label: "Copy Antigravity Bridge Rules", run: () => copyBridgeRules() },
+      { group: "Action", label: "Export Current Session (.md)", run: () => state.activeSessionId && exportSession(state.activeSessionId) },
+      { group: "Action", label: "New Chat Session", run: () => createSession() },
+      { group: "Action", label: "Open Settings Drawer", run: () => openDrawer("settings") },
+      { group: "Action", label: "Open Companion Memory", run: () => openDrawer("memory") },
+      { group: "Action", label: "Open Live Logs", run: () => openDrawer("logs") },
+      { group: "Action", label: "Emergency Stop (F12)", run: () => wsSend({ action: "emergency_stop" }) },
+      { group: "Action", label: "Quit Server & Free VRAM", run: () => quitServer() },
+    ];
+    for (const [name, folder] of Object.entries(state.workspaceProfiles || {})) {
+      items.push({
+        group: "Workspace",
+        label: `${name} (${folder})`,
+        run: () => switchWorkspaceProfile(name),
+      });
+    }
+    for (const sess of state.sessions || []) {
+      items.push({
+        group: "Session",
+        label: sess.title || sess.id,
+        run: () => selectSession(sess.id),
+      });
+    }
+    for (const macro of state.prompts || []) {
+      items.push({
+        group: "Macro",
+        label: macro.label || macro.trigger,
+        run: () => runMacro(macro.trigger),
+      });
+    }
+    for (const app of state.desktopApps || []) {
+      items.push({
+        group: "App",
+        label: `Open ${app.name}`,
+        run: () => {
+          if (!state.activeSessionId) return;
+          apiFetch(`/api/sessions/${encodeURIComponent(state.activeSessionId)}/messages`, {
+            method: "POST",
+            body: JSON.stringify({ content: `/open ${app.name}`, engine: state.engine, source: "palette" }),
+          }).catch((err) => showToast(err.message));
+        },
+      });
+    }
+    return items;
+  }
+
+  function renderPaletteList() {
+    if (!el.paletteList || !el.paletteInput) return;
+    const q = el.paletteInput.value;
+    const all = buildPaletteItems();
+    const ranked = all
+      .map((item) => ({ item, score: fuzzyScore(q, `${item.group} ${item.label}`) }))
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 30)
+      .map((x) => x.item);
+
+    state.paletteItems = ranked;
+    if (state.paletteSelectedIdx >= ranked.length) state.paletteSelectedIdx = 0;
+
+    el.paletteList.innerHTML = "";
+    if (!ranked.length) {
+      el.paletteList.innerHTML = '<div class="palette-empty">No matching commands</div>';
+      return;
+    }
+    ranked.forEach((item, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "palette-item" + (idx === state.paletteSelectedIdx ? " selected" : "");
+      btn.setAttribute("role", "option");
+      btn.innerHTML = `<span>${escapeHtml(item.label)}</span><span class="palette-item-group">${escapeHtml(item.group)}</span>`;
+      btn.addEventListener("click", () => executePaletteItem(idx));
+      el.paletteList.appendChild(btn);
+    });
+  }
+
+  async function openCommandPalette() {
+    if (!el.commandPaletteModal || !el.paletteBackdrop) return;
+    state.paletteOpen = true;
+    state.paletteSelectedIdx = 0;
+    el.paletteBackdrop.classList.remove("hidden");
+    el.commandPaletteModal.classList.remove("hidden");
+    if (el.paletteInput) {
+      el.paletteInput.value = "";
+      el.paletteInput.focus();
+    }
+    if (!state.desktopApps.length) {
+      try {
+        const data = await apiFetch("/api/desktop/apps");
+        state.desktopApps = data.apps || [];
+      } catch (_) {}
+    }
+    renderPaletteList();
+  }
+
+  function closeCommandPalette() {
+    state.paletteOpen = false;
+    if (el.paletteBackdrop) el.paletteBackdrop.classList.add("hidden");
+    if (el.commandPaletteModal) el.commandPaletteModal.classList.add("hidden");
+  }
+
+  function executePaletteItem(idx) {
+    const picked = state.paletteItems[idx];
+    closeCommandPalette();
+    if (picked && typeof picked.run === "function") {
+      picked.run();
+    }
+  }
+
+  if (el.paletteBackdrop) el.paletteBackdrop.addEventListener("click", closeCommandPalette);
+  if (el.paletteInput) {
+    el.paletteInput.addEventListener("input", () => {
+      state.paletteSelectedIdx = 0;
+      renderPaletteList();
+    });
+    el.paletteInput.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (state.paletteItems.length) {
+          state.paletteSelectedIdx = (state.paletteSelectedIdx + 1) % state.paletteItems.length;
+          renderPaletteList();
+        }
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (state.paletteItems.length) {
+          state.paletteSelectedIdx =
+            (state.paletteSelectedIdx - 1 + state.paletteItems.length) % state.paletteItems.length;
+          renderPaletteList();
+        }
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        executePaletteItem(state.paletteSelectedIdx);
+      }
+    });
+  }
+
+  if (el.callView && callStage) {
+    el.callView.addEventListener("pointermove", (e) => {
+      if (!state.callViewActive) return;
+      const rect = el.callView.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      const ny = ((e.clientY - rect.top) / rect.height) * 2 - 1;
+      callStage.setPointerTarget(nx, ny);
+    });
+    el.callView.addEventListener("pointerleave", () => {
+      callStage.setPointerTarget(0, 0);
+    });
+  }
+
   // Global keyboard shortcuts inside app window
   window.addEventListener("keydown", (e) => {
+    if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if (state.paletteOpen) closeCommandPalette();
+      else openCommandPalette();
+      return;
+    }
+    if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "c") {
+      e.preventDefault();
+      setCallView(!state.callViewActive);
+      return;
+    }
     if (e.key === "Escape") {
-      if (state.countdownActive) {
+      if (state.paletteOpen) {
+        closeCommandPalette();
+      } else if (el.imageLightbox && !el.imageLightbox.classList.contains("hidden")) {
+        el.imageLightbox.classList.add("hidden");
+      } else if (state.pendingConfirm) {
+        resolvePendingConfirm("cancel");
+      } else if (state.countdownActive) {
         wsSend({ action: "cancel_countdown" });
+      } else if (el.pngtuberModal && !el.pngtuberModal.classList.contains("hidden")) {
+        closePngModal();
       } else if (!el.sideDrawer.classList.contains("hidden")) {
         closeDrawer();
       }
@@ -1330,6 +2413,12 @@
       state.dispatchMode = st.mode || "SAFE_PASTE";
       state.voiceGuard = Boolean(st.voice_guard);
       state.autoReadTts = Boolean(st.auto_read_tts);
+      state.handsFree = Boolean(st.hands_free);
+      state.bargeIn = Boolean(st.barge_in);
+      state.avatarStyle = st.avatar_style || "mascot";
+      state.workspaceProfiles = st.workspace_profiles || {};
+      state.activeWorkspaceProfile = st.active_workspace_profile || "";
+      renderWorkspaceProfiles();
       applyControlsUI();
       state.prompts = promptData.items || [];
       renderMacros();
@@ -1341,6 +2430,7 @@
       }
       refreshModels();
       refreshMcpStatus();
+      refreshAvatarStatus();
       connectWS();
     } catch (err) {
       applyStatus("BLOCKED", `Init error: ${err.message}`);

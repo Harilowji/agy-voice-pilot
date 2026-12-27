@@ -88,7 +88,9 @@ def test_voice_stop_intercept_blocks_stop_phrases_and_allows_coding_prompts() ->
         "abort",
         "cancel please",
     ):
-        assert is_stop_command(phrase, DEFAULT_STOP_KEYWORDS), f"Expected stop match for: {phrase!r}"
+        assert is_stop_command(phrase, DEFAULT_STOP_KEYWORDS), (
+            f"Expected stop match for: {phrase!r}"
+        )
 
     for normal_prompt in (
         "viết hàm python để xử lý danh sách stop words trong tiếng anh",
@@ -96,9 +98,9 @@ def test_voice_stop_intercept_blocks_stop_phrases_and_allows_coding_prompts() ->
         "tạo unit test cho chức năng cancel subscription",
         "chạy pytest và báo kết quả",
     ):
-        assert not is_stop_command(
-            normal_prompt, DEFAULT_STOP_KEYWORDS
-        ), f"Should NOT intercept normal prompt: {normal_prompt!r}"
+        assert not is_stop_command(normal_prompt, DEFAULT_STOP_KEYWORDS), (
+            f"Should NOT intercept normal prompt: {normal_prompt!r}"
+        )
 
 
 def test_voice_stop_intercept_prevents_chat_dispatch() -> None:
@@ -179,7 +181,9 @@ def test_mouse_corner_failsafe_ignores_negative_multimonitor_coords() -> None:
 
 def test_terminate_kills_recursive_children_before_parent_and_skips_protected() -> None:
     order: list[int] = []
-    safe_host_child = FakeProcess(pid=501, name="Code.exe", cmdline=["Code.exe"], terminate_log=order)
+    safe_host_child = FakeProcess(
+        pid=501, name="Code.exe", cmdline=["Code.exe"], terminate_log=order
+    )
     mcp_worker_child = FakeProcess(
         pid=502,
         name="python.exe",
@@ -279,7 +283,9 @@ def test_audio_recorder_start_resets_state_on_input_stream_error_and_caps_durati
 
 def test_terminate_kills_only_windows_mcp_and_protects_host_apps() -> None:
     fake_procs = [
-        FakeProcess(pid=101, name="Antigravity.exe", cmdline=["Antigravity.exe", "--mcp", "windows-mcp"]),
+        FakeProcess(
+            pid=101, name="Antigravity.exe", cmdline=["Antigravity.exe", "--mcp", "windows-mcp"]
+        ),
         FakeProcess(pid=102, name="Code.exe", cmdline=["Code.exe", "windows-mcp"]),
         FakeProcess(pid=103, name="WindowsTerminal.exe", cmdline=["WindowsTerminal.exe"]),
         FakeProcess(pid=104, name="pwsh.exe", cmdline=["pwsh.exe", "-File", "toggle_mcp.ps1"]),
@@ -297,7 +303,9 @@ def test_terminate_kills_only_windows_mcp_and_protects_host_apps() -> None:
     ]
 
     # Direct classifier assertions
-    assert is_windows_mcp_process(101, "Antigravity.exe", ["Antigravity.exe", "windows-mcp"]) is False
+    assert (
+        is_windows_mcp_process(101, "Antigravity.exe", ["Antigravity.exe", "windows-mcp"]) is False
+    )
     assert is_windows_mcp_process(102, "Code.exe", ["Code.exe", "windows-mcp"]) is False
     assert is_windows_mcp_process(105, "python.exe", ["python.exe", "-m", "pytest"]) is False
     assert is_windows_mcp_process(201, "windows-mcp.exe", ["windows-mcp.exe", "serve"]) is True

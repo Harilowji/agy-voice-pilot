@@ -27,7 +27,8 @@
     "rate": "+5%",
     "volume": "+0%",
     "watch_reply_file": true,
-    "reply_poll_interval_sec": 0.4
+    "reply_poll_interval_sec": 0.4,
+    "offline_fallback": true
   },
   "hotkeys": {
     "push_to_talk": "f9",
@@ -140,7 +141,21 @@
     "default_engine": "antigravity",
     "antigravity_mode": "cli",
     "workspace_dir": "",
+    "workspace_profiles": {},
+    "active_workspace_profile": "",
     "auto_read_tts": true,
     "show_mini_hud": false
+  },
+  "memory": {
+    "enabled": true,
+    "max_context_chars": 600
+  },
+  "call_mode": {
+    "avatar_style": "mascot",
+    "hands_free_silence_sec": 0.9,
+    "hands_free_speech_threshold": 0.025,
+    "hands_free_max_utterance_sec": 25.0,
+    "barge_in_enabled": false,
+    "barge_in_multiplier": 2.5
   }
 }

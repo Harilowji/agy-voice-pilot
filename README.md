@@ -1,51 +1,24 @@
 # agy-voice-pilot
 
 [![CI](https://github.com/Harilowji/agy-voice-pilot/actions/workflows/ci.yml/badge.svg)](https://github.com/Harilowji/agy-voice-pilot/actions/workflows/ci.yml)
+[![Version: 1.0.0](https://img.shields.io/badge/version-1.0.0-7B2CBF.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D6.svg)](#)
 
-> **Two-way voice pilot + OS-level 3-Layer Emergency Stop** for controlling **Antigravity** (and Windows CLI/IDE coding agents) alongside desktop automation (`windows-mcp`).
+> **Flagship Local-First Multimodal Voice & Screen OS Companion** for **Antigravity**, local LLMs (**LM Studio**), and safe Windows automation (`windows-mcp`) — guarded by a **sub-100ms 3-Layer OS Emergency Stop**.
 >
-> 📖 Tiếng Việt: xem [README.vi.md](README.vi.md)
+> 📖 Tiếng Việt: xem [README.vi.md](README.vi.md) · 📜 Full history: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
-## What's New in v0.4.0 — Zero-Config Desktop Router & Silent Launcher
+## Highlights in v1.0.0
 
-- **Zero-Config 2-Tier Desktop Automation Router:**
-  - **Tier 1 — Fast Path (`<50ms`, 0 cloud tokens):** Auto-discovers Windows Start Menu `.lnk` shortcuts (`ProgramData` + `%APPDATA%`), Desktop `.lnk` shortcuts, and common `PATH` apps into an in-memory fuzzy index at startup (user `apps`/`links` in `config.local.json` stay optional overrides). Handles instant app/game launches (process launch only — anti-cheat safe), window focus/maximize/minimize/snap left-right, dual-monitor moves, media/volume controls, and `discord://` / URL deep-links.
-  - **Tier 2 — Autonomous `Antigravity + windows-mcp` GUI Handoff:** Classifies multi-step in-app GUI tasks (heuristics + optional `0.8s` fail-open LM Studio classifier), attaches a **Live Desktop Context Snapshot** (foreground + visible windows via `EnumWindows`, excluding `agy-voice-pilot`), and hands off directly to Antigravity with strict `game_blocklist` safety directives while leaving coding prompts untouched.
-- **Top Bar `MCP: ON / OFF` Live Toggle & 1-Click Retry:** Arm or disarm `windows-mcp` in 1 click directly from the Desktop App header (`GET /api/mcp/status`, `POST /api/mcp/toggle` wrapping `scripts/toggle_mcp.ps1`), with an inline **"Enable MCP & Retry"** banner whenever a GUI task is requested while MCP is off.
-- **Silent Desktop Shortcut Installer (`scripts/create-desktop-shortcut.ps1`):** Creates an `AGY Voice Pilot.lnk` Desktop shortcut targeting `.venv\Scripts\pythonw.exe -m agy_voice_pilot.main --app` with a custom multi-size dark-purple app icon (`app_icon.ico`) for zero black console window flash (supports `-Remove`).
-
----
-
-## What's New in v0.3.0 — Windows Desktop Voice Chatbot App
-
-- **Native-Feeling Desktop App (`--app`, zero Electron bloat):** Local-only FastAPI + Uvicorn + WebSockets backend (`127.0.0.1:8765`, auto-picking a free port if busy) secured with a per-session random auth/CSRF token, opening in frameless Microsoft Edge/Chrome `--app` mode with 100% offline Dark-Glass UI (no external CDNs).
-- **Dual Chat Engine (Switchable per Session / Message):**
-  - **LM Studio Streaming Mode:** Live model picker (`GET /v1/models`), SSE token streaming (`stream: true`), and progressive sentence-by-sentence TTS playback when Auto-Read is ON.
-  - **Antigravity Bridge Mode:** Dispatches text/voice prompts safely through `SafeDispatcher` (`SAFE_PASTE` / `AUTO_SEND`, whitelist, anti-cheat blocklist, `Esc`-cancellable 1.2s countdown) and streams `reply.txt` responses back into the chat thread.
-- **Persistent SQLite History (`chat_history.db`, WAL mode):** Stored cleanly inside `config.temp_dir` with full CRUD, search across titles & messages, raw-vs-polished transcript diff badge, per-message Speak/Copy/Re-dispatch actions, and clean `.md` export.
-- **Live Voice Composer, Settings & Logs Drawer:** Animated ~25Hz RMS waveform bar, click/hold Mic button synced with global `F9`, inline `1.2s` countdown banner, prominent red `STOP (F12)` Emergency Stop button, atomic `config.local.json` settings editor, and live `agy-voice-pilot.log` stream.
-- **CLI Modes:** `agy-voice-pilot` / `--app` (Desktop Chatbot), `--hud` (classic floating `tkinter` HUD), `--web-only` (server without launching browser), `--mini-hud` (Desktop App + floating HUD), `--smoke-hud`, `--check-stt`.
-
----
-
-## What's New in v0.2.0
-
-- **Sentence-Chunked TTS + Code/Traceback Sanitizer:** Strips Python tracebacks, collapses fenced code blocks into a short spoken notice, replaces raw URLs, and streams chunks via a Producer–Consumer prefetch pipeline (reusing `OutputStream` across identical sample rates while preserving `<20ms` immediate abort).
-- **Live HUD Audio Meter & `Esc`-Cancellable Countdown:** 4px real-time RMS audio meter on the floating HUD plus a shrinking `1.2s` `AUTO_SEND` preview bar cancellable instantaneously via `Esc` (without intercepting `Enter`).
-- **Optional Zero-Dependency Local LLM Post-Processor + Whisper Glossary:** OpenAI-compatible LM Studio transcript cleaner/polisher (strict fail-open with timeout & runaway guards, disabled by default) paired with deduplicated Whisper `initial_prompt` domain glossaries.
-- **Hardened Hotkeys, Single-Instance Guard, Rotating Logs & Voice Macros:** Config-driven hotkeys with Win32 `GetAsyncKeyState` anti-stuck modifier checks and per-action debounce, named mutex single-instance guard, `2 MB` rotating UTF-8 log (`agy-voice-pilot.log`), and local VI/EN control intents & prompt macros (`file:` path-traversal safe).
-- **Stability Fixes:** Dual-monitor negative-coordinate failsafe guard (`0 <= x,y <= threshold`), exact `process_stem` window matching to eliminate browser-tab false positives, recursive `windows-mcp` child process termination, and mic lock/duration-cap hardening.
-
----
-
-## Why agy-voice-pilot?
-
-Giving an AI agent mouse and keyboard control via `windows-mcp` is powerful — until an unexpected popup steals focus or the agent loops in the wrong window. **`agy-voice-pilot`** pairs fast local speech-to-text (`faster-whisper`) and neural voice feedback (`edge-tts`) with a **sub-100ms OS-level kill switch** that terminates *only* the `windows-mcp` worker process while keeping Antigravity, VS Code, and your terminals untouched.
+- **Zero-Dependency Screen Vision & Multimodal Chat:** Say *"what's on my screen"* / *"xem màn hình lỗi gì đây"*, click the Camera button, paste (`Ctrl+V`), or drag-and-drop screenshots into the Composer. Captures via native Win32 GDI `BitBlt` + `numpy` downscale (`<=1280px`) + stdlib PNG (excludes `agy-voice-pilot` windows, 24h TTL cleanup), sending OpenAI multimodal `image_url` payloads to LM Studio VLMs or local screenshot paths to Antigravity with click-to-zoom lightbox preview.
+- **Transparent Local Companion Memory & Multi-Workspace Profiles:** Say *"nhớ giúp tôi là..."* / *"remember that..."* or manage facts directly in the Settings Drawer **Memory** tab (SQLite WAL inside `chat_history.db`, pinned + relevant facts capped at `<=600` chars). Switch Workspace Profiles in 1 click from the sidebar to update `workspace_dir` and refresh `WorkspaceGlossaryCache` automatically.
+- **Native Windows System Tray:** Pure Win32 `ctypes` tray icon (`app_icon.ico`) with live status & MCP tooltip, double-click window reopen, and right-click quick controls (`Open`, `Call Mode`, `Hands-Free`, `Toggle windows-mcp`, `Emergency Stop (F12)`, `Quit & Free VRAM`).
+- **Command Palette (`Ctrl+K`), Mic Audio Replay & Mascot v2:** Fuzzy-search `Ctrl+K` palette across Actions, Sessions, Workspace Profiles, Macros, and auto-discovered Desktop Apps; bounded 5-turn / `10 MB` RAM WAV ring buffer with **"Replay my mic"** on recent voice bubbles; Mascot v2 cursor eye tracking, `happy`/`focused`/`alert` expressions, and `visibilitychange` auto-pause (0% background GPU/CPU).
+- **Precision Voice, Call Mode & Safe Desktop Automation:** Local `faster-whisper` (300ms pre-roll, hallucination filter, adaptive noise floor), sentence-chunked `edge-tts` with offline Windows `System.Speech` fallback, 60fps Call View (**Mascot v2 / Shadow Orb / PNGTuber**) with Hands-Free VAD + Barge-In, and a **103-case verified** (`>= 98%`, 0% coding hijacks, 0% E-Stop misses) 2-Tier Desktop Automation Router (`<50ms` Fast Path + Autonomous `Antigravity + windows-mcp` GUI Handoff + `confirm_required` safety cards).
 
 ---
 
@@ -53,23 +26,25 @@ Giving an AI agent mouse and keyboard control via `windows-mcp` is powerful — 
 
 ```mermaid
 flowchart TD
-    Mic["Microphone (Push-to-Talk F9 / Voice Guard)"] --> STT["Local STT (faster-whisper: CUDA fp16 -> CPU int8)"]
+    Mic["Mic (F9 PTT / Hands-Free VAD + 300ms Pre-Roll)"] --> STT["Local STT (faster-whisper CUDA fp16 -> CPU int8 + Hallucination Filter + Workspace Glossary)"]
     STT --> Intercept{"Layer 3: Voice Stop Intercept?"}
     Intercept -- "Match (stop / dừng lại / hủy)" --> EStop["3-Layer OS Emergency Stop (<100ms)"]
-    Intercept -- "Normal Command" --> Dispatch["Safe Dispatcher (Whitelist + Game Hard-Block)"]
-    Dispatch -- "SAFE_PASTE (default)" --> Paste["Ctrl+V into Focused Chat"]
-    Dispatch -- "AUTO_SEND (1.2s countdown)" --> Send["Ctrl+V + Enter (Whitelisted Only)"]
+    Intercept -- "Clean Transcript" --> Router["Multi-Tier Router (Macros -> Memory -> Vision -> Fast Path -> Confirm -> GUI Handoff -> Chat)"]
 
-    F12["Layer 1: Global Hotkey F12"] --> EStop
-    Corner["Layer 2: Mouse Corner Failsafe (x<=5, y<=5 for 0.25s)"] --> EStop
-    HudBtn["HUD Red STOP Button"] --> EStop
+    Router -- "Vision" --> Vision["Win32 GDI BitBlt + PNG (<temp_dir>/captures, 24h TTL)"]
+    Router -- "Memory" --> Memory["SQLite Companion Memory (<=600 char context)"]
+    Router -- "Fast Path (<50ms)" --> Desktop["Start Menu/Desktop Launcher · Dual-Monitor Layout · Media Keys"]
+    Router -- "GUI Handoff" --> Agy["Antigravity CLI / Bridge + windows-mcp + Live Desktop Snapshot"]
+    Router -- "Chat" --> Dual["Dual Engine: Antigravity | LM Studio SSE Streaming (Multimodal)"]
 
-    EStop --> CutAudio["Abort Mic + Cancel Queue + Cut TTS"]
-    EStop --> KillMCP["psutil terminate/kill ONLY windows-mcp"]
-    EStop --> CtrlC["Optional Ctrl+C to Whitelisted Target"]
+    F12["Layer 1: F12 Hotkey"] --> EStop
+    Corner["Layer 2: Top-Left Corner (0..5px, 0.25s)"] --> EStop
+    TrayBtn["System Tray / HUD / Web STOP"] --> EStop
 
-    Reply["<temp_dir>/reply.txt Watcher + Ctrl+Alt+R Clipboard"] --> Phonetics["Phonetic Normalizer (tts_phonetics.json)"]
-    Phonetics --> TTS["In-Process TTS (edge-tts + PyAV + sounddevice)"]
+    EStop --> CutAll["Abort Mic + Cancel Streams + Cut TTS + Kill ONLY windows-mcp Tree"]
+
+    Dual --> TTS["Chunked TTS (edge-tts -> System.Speech Offline Fallback) + 25Hz tts_level Lip-Sync"]
+    TTS --> UI["Offline Dark-Glass Desktop UI (--app · Chat · Call Mode 60fps · Ctrl+K · Tray)"]
 ```
 
 ---
@@ -78,34 +53,29 @@ flowchart TD
 
 | Layer | Trigger | Default State | How It Works |
 | :--- | :--- | :--- | :--- |
-| **Layer 1** | Global Hotkey **`F12`** | Always ON | Global hook works regardless of focused window (no Admin needed). |
-| **Layer 2** | **Mouse Corner Failsafe** | ON (configurable) | Slam mouse into top-left `(x <= 5, y <= 5)` and hold `0.25s`. |
-| **Layer 3** | **Voice Stop Intercept** + **Voice Guard** | Intercept ON / Guard OFF | Keywords (`stop`, `abort`, `cancel`, `dừng`, `dừng lại`, `hủy`, `ngưng`, `tắt ngay`) are **never** pasted into chat; instead they fire E-Stop. Toggle **Voice Guard** on the HUD for hands-free listening while AI controls GUI. |
+| **Layer 1** | Global Hotkey **`F12`** | Always ON | Global user-space hook works from any window (no Admin required). |
+| **Layer 2** | **Mouse Corner Failsafe** | ON | Slam mouse into primary monitor top-left `(0 <= x <= 5, 0 <= y <= 5)` for `0.25s` (multi-monitor negative-coordinate safe). |
+| **Layer 3** | **Voice Stop Intercept** + **Voice Guard** | Intercept ON / Guard OFF | Keywords (`stop`, `abort`, `cancel`, `dừng`, `dừng lại`, `hủy`, `ngưng`, `tắt ngay`) run **before** macros, LLM post-processing, or chat and immediately fire E-Stop. |
 
-When triggered, `EmergencyStopController` immediately:
-1. Aborts microphone capture, cancels any pending `AUTO_SEND` countdown, and cuts in-process TTS output.
-2. Uses `psutil` to `terminate()` (fallback `kill()`) **strictly** `windows-mcp` worker processes — protected host apps (`Antigravity`, `Code`, `WindowsTerminal`, `pwsh`, `powershell`, `cmd`, `explorer`) are **never** touched.
-3. Optionally sends `Ctrl+C` if the foreground window is a whitelisted agent/terminal window.
-4. Emits a short confirmation beep and switches the floating HUD to **`STOPPED (MCP CUT)`**.
+When triggered, `EmergencyStopController` immediately aborts mic/Hands-Free capture, cancels active streams/countdowns, cuts TTS in `<20ms`, and terminates **strictly** the `windows-mcp` process tree (`proc.children(recursive=True)` + parent) via `psutil` — protected host apps (`Antigravity`, `Code`, `WindowsTerminal`, `pwsh`, `powershell`, `cmd`, `explorer`) are never touched.
 
 ---
 
 ## Quickstart
 
-### 1. Prerequisites
+### 1. Prerequisites & Install
 - Windows 10/11 (standard user — **no Administrator rights required**)
 - [`uv`](https://docs.astral.sh/uv/) (`uv` and `uvx` on `PATH`)
 
-### 2. Install dependencies into local `.venv`
 ```powershell
 uv python install 3.12
 uv sync --python 3.12 --extra dev
-# Optional: enable NVIDIA CUDA runtime DLLs for faster-whisper float16
+# Optional: NVIDIA CUDA runtime DLLs for faster-whisper float16
 # uv sync --python 3.12 --extra dev --extra cuda
 ```
 
-### 3. Configure local paths (optional)
-`config.example.json` uses portable relative defaults (`./.runtime/models`, `./.runtime/temp`). To redirect Whisper models, temp files, or `uv` cache to another drive (e.g. `D:`), create a gitignored `config.local.json`:
+### 2. Optional Local Path Overrides (`config.local.json`, gitignored)
+`config.example.json` uses portable relative defaults (`./.runtime/models`, `./.runtime/temp`). To store Whisper models, SQLite DB, screenshots, avatars, and logs on another drive (e.g. `D:`), create `config.local.json`:
 ```json
 {
   "paths": {
@@ -115,71 +85,56 @@ uv sync --python 3.12 --extra dev
   }
 }
 ```
-Environment variables (`AGY_VOICE_LANGUAGE`, `AGY_VOICE_WHISPER_MODEL_DIR`, `AGY_VOICE_TEMP_DIR`, `AGY_VOICE_STT_DEVICE`, `AGY_VOICE_DISPATCH_MODE`, etc.) also override config values.
 
-### 4. Toggle `windows-mcp` in Antigravity
+### 3. Toggle `windows-mcp` & Launch
 ```powershell
+# Inspect or toggle windows-mcp safely (creates timestamped mcp_config.json.bak.<ts>)
 .\scripts\toggle_mcp.ps1 -Status
 .\scripts\toggle_mcp.ps1 -Enable
-# Save tokens when pure coding (no GUI automation needed):
-.\scripts\toggle_mcp.ps1 -Disable
-```
-Every `-Enable` or `-Disable` automatically creates a timestamped backup (`mcp_config.json.bak.<timestamp>`), preserves all other MCP servers, writes UTF-8 (no BOM), and validates JSON.
 
-### 5. Launch Voice Pilot (1-click or Silent Desktop Shortcut)
-```powershell
-# Optional: install silent Desktop shortcut (zero console window + custom icon)
+# Install silent Desktop shortcut (zero black console window + custom dark-purple icon)
 .\scripts\create-desktop-shortcut.ps1
-# Remove shortcut later:
-# .\scripts\create-desktop-shortcut.ps1 -Remove
 
-# Desktop Voice Chatbot App (default — opens frameless Edge/Chrome --app window)
-.\scripts\start-voice-pilot.ps1
-
-# Classic lightweight floating tkinter HUD only
-.\scripts\start-voice-pilot.ps1 --hud
-
-# Local server only (no browser window — dev/testing)
-.\scripts\start-voice-pilot.ps1 --web-only
+# Or launch directly from terminal:
+.\scripts\start-voice-pilot.ps1              # Flagship Desktop App (--app + System Tray)
+.\scripts\start-voice-pilot.ps1 --hud        # Classic lightweight floating tkinter HUD
+.\scripts\start-voice-pilot.ps1 --web-only   # Headless local server (dev/testing)
 ```
-Paste [prompts/antigravity_voice_rules.en.md](prompts/antigravity_voice_rules.en.md) (or [prompts/antigravity_voice_rules.md](prompts/antigravity_voice_rules.md) for Vietnamese) into your Antigravity session so the agent follows CLI-first safety and writes 1–2 sentence voice summaries to `<temp_dir>\reply.txt`.
+Click **Copy Bridge Rules** in Antigravity Bridge mode (or paste [prompts/antigravity_voice_rules.en.md](prompts/antigravity_voice_rules.en.md) / [prompts/antigravity_voice_rules.md](prompts/antigravity_voice_rules.md)) into your Antigravity session.
 
 ---
 
-## Hotkeys & Controls
+## Keyboard Shortcuts & Controls
 
 | Shortcut / Control | Action |
 | :--- | :--- |
-| **`F9`** (Hold & Release) | Push-to-Talk: hold to speak, release to transcribe & dispatch |
-| **`F12`** | Emergency Stop: cut recording, TTS, queue, and terminate `windows-mcp` |
-| **Mouse `(0, 0)` hold `0.25s`** | Mouse Corner Failsafe: same OS-level Emergency Stop |
-| **`Ctrl + Alt + R`** | Read current Windows clipboard aloud via `edge-tts` |
-| **HUD `SAFE / AUTO`** | Switch between `SAFE_PASTE` (paste only) and `AUTO_SEND` (`1.2s` cancellable countdown) |
-| **HUD `GUARD: OFF/ON`** | Toggle hands-free Voice Guard during autonomous GUI runs |
-| **HUD `STOP (F12)`** | One-click Emergency Stop (uses `WS_EX_NOACTIVATE` — never steals focus) |
+| **`F9`** (Hold & Release) | Push-to-Talk voice input (with 300ms pre-roll & mic replay) |
+| **`F12`** | 3-Layer OS Emergency Stop (cuts mic, TTS, streams & `windows-mcp`) |
+| **Mouse `(0..5, 0..5)` hold `0.25s`** | Mouse Corner Failsafe Emergency Stop |
+| **`Ctrl + K`** | Open global Command Palette (Actions, Sessions, Profiles, Macros, Apps) |
+| **`Ctrl + Shift + C`** | Toggle Live 60fps Animated Call View (Mascot v2 / Shadow Orb / PNGTuber) |
+| **`Ctrl + V`** (in Composer) | Paste clipboard image directly as a multimodal Vision attachment |
+| **`Ctrl + Alt + R`** | Read current Windows clipboard aloud via TTS |
+| **`Esc`** | Cancel `1.2s` `AUTO_SEND` / confirmation card / close modals |
+| **System Tray (Double-Click / Right-Click)** | Reopen window, toggle Call Mode / Hands-Free / `windows-mcp`, E-Stop, or Quit & Free VRAM |
 
 ---
 
 ## Security & Anti-Cheat Safety
 
-- **No Administrator privileges:** Uses standard user-space APIs (`pynput`, `GetCursorPos`, `SendInput`, `psutil`).
-- **Hard Game Blocklist (Anti-Cheat Safe):** Synthetic keystrokes (`Ctrl+V` / `Enter`) are **hard-blocked in BOTH `SAFE_PASTE` and `AUTO_SEND`** whenever the foreground window matches protected games/anti-cheat processes (`VALORANT-Win64-Shipping`, `Valorant`, `TslGame`, `PUBG`, `RiotClientServices`, `cs2`, `EasyAntiCheat`, `BEService`).
-- **Strict `AUTO_SEND` Whitelist:** Auto-sending is restricted exclusively to `Antigravity`, `WindowsTerminal`, `Code`, `pwsh`, `powershell`, and `cmd`, and re-checks the foreground window *after* the `1.2s` countdown to defeat Alt-Tab race conditions.
-- **Zero Hardcoded Personal Paths:** Machine-specific paths live solely in gitignored `config.local.json`.
+- **Localhost-Only & Token Authenticated:** Binds strictly to `127.0.0.1` with a per-session random `X-Agy-Token` + strict localhost `Origin` check (`401`/`403` on unauthorized or cross-origin requests), path-traversal guards on vision/avatar/macro paths, and magic-byte + size validation on uploads (`<=8 MB` vision, `<=5 MB` avatars).
+- **Hard Anti-Cheat Game Blocklist:** Synthetic keyboard/mouse injection is **hard-blocked** for protected games/anti-cheat (`VALORANT-Win64-Shipping`, `Valorant`, `TslGame`, `PUBG`, `RiotClientServices`, `cs2`, `EasyAntiCheat`, `BEService`). Launching a game shortcut/executable via OS `startfile` is safe and allowed.
+- **No Administrator Privileges & Zero Personal Path Leaks:** Uses standard user-space Windows APIs only; machine-specific paths live exclusively in gitignored `config.local.json`.
 
 ---
 
-## Development & Testing
+## Development & Verification
 
 ```powershell
-# Lint
+uv run ruff format --check .
 uv run ruff check .
-
-# Fast CI-safe unit tests (no network, GPU, or audio hardware required)
-uv run pytest -m "not live"
-
-# Full test suite including live edge-tts, faster-whisper, and HUD smoke tests
-uv run pytest
+uv run pytest -m "not live"   # Full offline suite + security audit + 103-case accuracy eval
+uv run pytest                 # Includes live edge-tts, faster-whisper & HUD smoke tests
 ```
 
 ## License

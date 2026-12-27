@@ -72,9 +72,7 @@ def parse_hotkey_spec(spec: str) -> tuple[frozenset[str], str]:
             non_modifiers.append(part)
 
     if len(non_modifiers) != 1:
-        raise ValueError(
-            f"Hotkey specification {spec!r} must have exactly one non-modifier key"
-        )
+        raise ValueError(f"Hotkey specification {spec!r} must have exactly one non-modifier key")
 
     return frozenset(modifiers), non_modifiers[0]
 
@@ -156,7 +154,9 @@ class HotkeyMatcher:
         """Drop modifiers stuck in software state when OS reports them released."""
         if not self._use_os_modifier_check:
             return
-        stale = [mod for mod in self._pressed_modifiers if not self._is_modifier_physically_down(mod)]
+        stale = [
+            mod for mod in self._pressed_modifiers if not self._is_modifier_physically_down(mod)
+        ]
         for mod in stale:
             self._pressed_modifiers.discard(mod)
 

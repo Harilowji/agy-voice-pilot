@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 import os
 import queue
+import re
 import secrets
 import shutil
 import socket
@@ -15,7 +17,9 @@ import sys
 import threading
 import time
 import urllib.request
+import wave
 import webbrowser
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -32,14 +36,27 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from . import __version__
 from .chat_store import ChatStore
 from .config import AppConfig, save_local_config_updates
 from .hotkeys import HotkeyMatcher
-from .llm_client import SentenceStreamBuffer, list_models, stream_chat_completion
+from .llm_client import (
+    SentenceStreamBuffer,
+    build_multimodal_user_content,
+    list_models,
+    stream_chat_completion,
+)
+from .memory_store import MemoryStore
+from .screen_vision import (
+    capture_screen_png,
+    detect_vision_image_mime,
+    encode_image_data_url,
+    find_vision_capture_file,
+    save_uploaded_vision_image,
+)
 from .stt_engine import list_audio_input_devices
 from .voice_macros import VoiceMacroRouter
 
@@ -47,6 +64,99 @@ logger = logging.getLogger(__name__)
 
 WEB_UI_DIR = Path(__file__).resolve().parent / "web_ui"
 RUNTIME_INSTANCE_FILENAME = "runtime_instance.json"
+AVATAR_STATES: frozenset[str] = frozenset({"idle", "blink", "talk", "think"})
+MAX_AVATAR_BYTES = 5 * 1024 * 1024  # 5 MB
+REPLAY_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,40}$")
+MAX_AUDIO_REPLAY_ITEMS = 5
+MAX_AUDIO_REPLAY_BYTES = 10 * 1024 * 1024  # 10 MB total RAM cap
+
+
+class AudioReplayRingBuffer:
+    """Bounded in-memory ring buffer storing recent voice utterances as 16-bit PCM WAV."""
+
+    def __init__(
+        self,
+        max_items: int = MAX_AUDIO_REPLAY_ITEMS,
+        max_total_bytes: int = MAX_AUDIO_REPLAY_BYTES,
+    ) -> None:
+        self.max_items = max(1, int(max_items))
+        self.max_total_bytes = max(4096, int(max_total_bytes))
+        self._lock = threading.Lock()
+        self._items: OrderedDict[str, bytes] = OrderedDict()
+        self._total_bytes = 0
+
+    @staticmethod
+    def encode_wav_bytes(audio: Any, sample_rate: int = 16000) -> bytes:
+        import numpy as np
+
+        arr = np.asarray(audio)
+        if arr.ndim > 1:
+            arr = arr.reshape(-1)
+        if arr.dtype == np.int16:
+            pcm = arr
+        else:
+            clipped = np.clip(arr.astype(np.float32, copy=False), -1.0, 1.0)
+            pcm = (clipped * 32767.0).astype(np.int16)
+
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(max(8000, int(sample_rate)))
+            wf.writeframes(pcm.tobytes())
+        return buf.getvalue()
+
+    def store(self, audio: Any, sample_rate: int = 16000, turn_id: str | None = None) -> str:
+        wav_bytes = self.encode_wav_bytes(audio, sample_rate=sample_rate)
+        if len(wav_bytes) > self.max_total_bytes:
+            # Trim excess tail samples so a single giant clip still respects the RAM cap
+            import numpy as np
+
+            max_samples = max(1, (self.max_total_bytes - 128) // 2)
+            arr = np.asarray(audio).reshape(-1)[:max_samples]
+            wav_bytes = self.encode_wav_bytes(arr, sample_rate=sample_rate)
+
+        tid = (turn_id or f"turn_{secrets.token_hex(6)}").strip()
+        if not REPLAY_ID_RE.fullmatch(tid):
+            raise ValueError(f"Invalid replay turn ID: {tid!r}")
+
+        with self._lock:
+            if tid in self._items:
+                self._total_bytes -= len(self._items.pop(tid))
+            self._items[tid] = wav_bytes
+            self._total_bytes += len(wav_bytes)
+            while (
+                len(self._items) > self.max_items or self._total_bytes > self.max_total_bytes
+            ) and len(self._items) > 1:
+                _old_id, old_bytes = self._items.popitem(last=False)
+                self._total_bytes -= len(old_bytes)
+        return tid
+
+    def get(self, turn_id: str) -> bytes | None:
+        if not REPLAY_ID_RE.fullmatch(turn_id):
+            raise ValueError(f"Invalid replay turn ID: {turn_id!r}")
+        with self._lock:
+            return self._items.get(turn_id)
+
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return self._total_bytes
+
+    def list_ids(self) -> list[str]:
+        with self._lock:
+            return list(self._items.keys())
+
+
+def detect_avatar_image_mime(data: bytes) -> str | None:
+    """Validate PNG, WebP, or GIF magic bytes without external libraries."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return None
 
 
 def runtime_instance_path(temp_dir: Path) -> Path:
@@ -271,6 +381,12 @@ class MessageSendRequest(BaseModel):
     model: str | None = None
     raw_transcript: str = ""
     source: str = "text"
+    image_ids: list[str] = Field(default_factory=list)
+
+
+class VisionCaptureRequest(BaseModel):
+    mode: str = Field(default="active_window")
+    max_edge: int = Field(default=1280, ge=256, le=3840)
 
 
 class SpeakRequest(BaseModel):
@@ -295,6 +411,36 @@ class ConfigPatchRequest(BaseModel):
 
 class McpToggleRequest(BaseModel):
     enable: bool | None = None
+
+
+class HandsFreeRequest(BaseModel):
+    enabled: bool | None = None
+    barge_in: bool | None = None
+
+
+class ConfirmActionRequest(BaseModel):
+    confirm_id: str = Field(min_length=1)
+    choice: str = Field(default="cancel")  # "run" | "chat" | "cancel"
+
+
+class GlossaryAddRequest(BaseModel):
+    term: str = Field(min_length=1, max_length=80)
+
+
+class MemoryCreateRequest(BaseModel):
+    content: str = Field(min_length=1, max_length=400)
+    category: str = Field(default="preference")
+    pinned: bool = Field(default=False)
+
+
+class MemoryUpdateRequest(BaseModel):
+    content: str | None = Field(default=None, max_length=400)
+    category: str | None = None
+    pinned: bool | None = None
+
+
+class WorkspaceProfileSwitchRequest(BaseModel):
+    profile: str = Field(min_length=1, max_length=80)
 
 
 def _run_toggle_mcp_script(args: list[str]) -> tuple[int, str, str]:
@@ -363,7 +509,10 @@ class VoiceChatbotController:
         self.pilot = pilot_app
         self.config: AppConfig = pilot_app.config
         self.store = chat_store
-        self.config_local_path = config_local_path or (self.config.project_root / "config.local.json")
+        self.memory_store = MemoryStore(chat_store.db_path)
+        self.config_local_path = config_local_path or (
+            self.config.project_root / "config.local.json"
+        )
         self.auth_token = auth_token or secrets.token_urlsafe(24)
         self._llm_opener_fn = llm_opener_fn
         self.antigravity_runner = antigravity_runner
@@ -380,10 +529,13 @@ class VoiceChatbotController:
         self._ws_clients: set[WebSocket] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._last_rms_emit = 0.0
+        self._last_tts_level_emit = 0.0
 
         self.status: str = "IDLE"
         self.detail: str = f"Ready ({pilot_app.stt.backend_label})"
-        self._stt_device: str = str(getattr(pilot_app.stt, "active_device", "unloaded") or "unloaded")
+        self._stt_device: str = str(
+            getattr(pilot_app.stt, "active_device", "unloaded") or "unloaded"
+        )
         self._stt_compute_type: str = str(
             getattr(pilot_app.stt, "active_compute_type", "unloaded") or "unloaded"
         )
@@ -399,6 +551,9 @@ class VoiceChatbotController:
             else "cli"
         )
         self.workspace_dir: str = str(self.config.ui.workspace_dir or "").strip()
+        self.active_workspace_profile: str = str(
+            self.config.ui.active_workspace_profile or ""
+        ).strip()
         self.active_model: str = self.config.post_process.model
         self.available_models: list[str] = []
         self.active_session_id: str = self._ensure_initial_session()
@@ -407,7 +562,12 @@ class VoiceChatbotController:
         self._stream_cancel = threading.Event()
         self._active_gen_cancel: threading.Event | None = None
         self._is_generating = False
+        self._gui_task_active = False
+        self._pending_confirmations: dict[str, dict[str, Any]] = {}
+        self._turn_metrics: list[dict[str, Any]] = []
+        self.audio_replay_buffer = AudioReplayRingBuffer()
         self._shutdown_requested = False
+        self._tray_icon: Any = None
         self._log_tail_stop = threading.Event()
         self._log_tail_thread: threading.Thread | None = None
 
@@ -420,6 +580,13 @@ class VoiceChatbotController:
             return str(existing[0]["id"])
         created = self.store.create_session(title="New Chat", mode=self.active_engine)
         return str(created["id"])
+
+    def attach_tray_icon(self, tray_icon: Any) -> None:
+        self._tray_icon = tray_icon
+        if tray_icon is not None:
+            tray_icon.update_tooltip(
+                status=self.status, mcp_enabled=self.mcp_enabled, update_mcp=True
+            )
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -611,7 +778,9 @@ class VoiceChatbotController:
                 "error": str(exc),
             }
         with self._lock:
-            self.mcp_enabled = bool(result["enabled"]) if result["status"] in {"ENABLED", "DISABLED"} else None
+            self.mcp_enabled = (
+                bool(result["enabled"]) if result["status"] in {"ENABLED", "DISABLED"} else None
+            )
         return result
 
     def toggle_mcp(self, enable: bool | None = None) -> dict[str, Any]:
@@ -633,6 +802,8 @@ class VoiceChatbotController:
 
         with self._lock:
             self.mcp_enabled = bool(result["enabled"])
+        if self._tray_icon is not None:
+            self._tray_icon.update_tooltip(mcp_enabled=self.mcp_enabled, update_mcp=True)
         self.broadcast(
             {
                 "type": "mcp_state",
@@ -706,17 +877,22 @@ class VoiceChatbotController:
         )
         self.broadcast({"type": "chat_message", "session_id": session_id, "message": notice})
 
+        self._set_gui_progress(True, f"Running GUI task via windows-mcp ({win_count} windows)")
+        final_prompt = handoff_prompt
+        mem_block = self._memory_block_for_query(handoff_prompt)
+        if mem_block:
+            final_prompt = f"[{mem_block}]\n\n{handoff_prompt}"
         if self._should_use_antigravity_cli():
             threading.Thread(
                 target=self._run_antigravity_cli_stream,
-                args=(session_id, handoff_prompt),
+                args=(session_id, final_prompt, True),
                 name="agy-gui-cli-stream",
                 daemon=True,
             ).start()
         else:
             threading.Thread(
                 target=self._run_antigravity_bridge,
-                args=(session_id, handoff_prompt),
+                args=(session_id, final_prompt, True),
                 name="agy-gui-bridge",
                 daemon=True,
             ).start()
@@ -734,6 +910,7 @@ class VoiceChatbotController:
                 pass
         self.stop_log_tailer()
         self.progressive_tts.shutdown()
+        self.memory_store.close()
 
     async def register_ws(self, ws: WebSocket) -> None:
         with self._lock:
@@ -783,6 +960,8 @@ class VoiceChatbotController:
         with self._lock:
             self.status = status
             self.detail = detail
+        if self._tray_icon is not None:
+            self._tray_icon.update_tooltip(status=status)
         self.broadcast({"type": "status", "status": status, "detail": detail})
 
     def on_pilot_rms(self, level: float) -> None:
@@ -790,7 +969,32 @@ class VoiceChatbotController:
         if level > 0.0 and (now - self._last_rms_emit) < 0.04:  # ~25Hz throttle
             return
         self._last_rms_emit = now
-        self.broadcast({"type": "rms_level", "level": round(float(level), 4)})
+        hf = getattr(self.pilot, "hands_free", None)
+        payload: dict[str, Any] = {"type": "rms_level", "level": round(float(level), 4)}
+        if hf is not None:
+            payload["noise_floor_rms"] = round(float(getattr(hf, "noise_floor_rms", 0.0)), 4)
+            payload["effective_threshold"] = round(
+                float(getattr(hf, "effective_threshold", 0.025)), 4
+            )
+        self.broadcast(payload)
+
+    def on_pilot_tts_level(self, level: float) -> None:
+        now = time.monotonic()
+        if level > 0.0 and (now - self._last_tts_level_emit) < 0.04:  # ~25Hz throttle
+            return
+        self._last_tts_level_emit = now
+        self.broadcast({"type": "tts_level", "level": round(float(level), 4)})
+
+    def on_pilot_call_state_change(self) -> None:
+        hf = getattr(self.pilot, "hands_free", None)
+        self.broadcast(
+            {
+                "type": "call_state",
+                "hands_free": bool(hf.is_active) if hf is not None else False,
+                "barge_in": bool(self.config.call_mode.barge_in_enabled),
+                "avatar_style": self.config.call_mode.avatar_style,
+            }
+        )
 
     def on_pilot_countdown(self, preview: str, remaining: float, total: float) -> None:
         self.broadcast(
@@ -873,7 +1077,183 @@ class VoiceChatbotController:
             self.speaking_message_id = msg["id"]
             self.pilot.tts.speak(text)
 
-    def on_desktop_command_executed(self, raw_transcript: str, result: Any) -> None:
+    def store_voice_audio(self, audio: Any, sample_rate: int = 16000) -> str:
+        """Persist recorded utterance in the bounded in-memory ring buffer for mic replay."""
+        return self.audio_replay_buffer.store(audio, sample_rate=sample_rate)
+
+    def get_voice_audio(self, turn_id: str) -> bytes | None:
+        return self.audio_replay_buffer.get(turn_id)
+
+    def list_discovered_desktop_apps(self) -> list[dict[str, str]]:
+        """Return configured aliases/links and auto-discovered desktop apps for Ctrl+K palette."""
+        items: list[dict[str, str]] = []
+        seen: set[str] = set()
+        dc = getattr(self.pilot, "desktop_commander", None)
+        if dc is None:
+            return items
+        for alias in sorted(self.config.desktop_commander.apps.keys()):
+            low = alias.lower()
+            if low not in seen:
+                seen.add(low)
+                items.append({"name": alias, "kind": "app"})
+        for alias in sorted(self.config.desktop_commander.links.keys()):
+            low = alias.lower()
+            if low not in seen:
+                seen.add(low)
+                items.append({"name": alias, "kind": "link"})
+        discovered_keys: set[str] = set()
+        for attr in ("_start_menu_cache", "_desktop_cache", "_path_bin_cache"):
+            mapping = getattr(dc, attr, None)
+            if isinstance(mapping, dict):
+                discovered_keys.update(str(k) for k in mapping.keys())
+        for name in sorted(discovered_keys):
+            low = name.lower()
+            if low not in seen:
+                seen.add(low)
+                items.append({"name": name, "kind": "discovered"})
+                if len(items) >= 120:
+                    break
+        return items
+
+    def record_turn_metric(self, entry: dict[str, Any]) -> None:
+        """Keep bounded per-turn latency & routing accuracy telemetry (last 30 turns)."""
+        payload = dict(entry)
+        payload.setdefault("timestamp", time.time())
+        with self._lock:
+            self._turn_metrics.append(payload)
+            if len(self._turn_metrics) > 30:
+                self._turn_metrics = self._turn_metrics[-30:]
+        self.broadcast({"type": "turn_metric", "metric": payload})
+
+    def get_turn_metrics(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._turn_metrics)
+
+    def _set_gui_progress(self, active: bool, label: str = "") -> None:
+        with self._lock:
+            self._gui_task_active = bool(active)
+        self.broadcast({"type": "gui_progress", "active": bool(active), "label": label})
+
+    def request_action_confirmation(
+        self,
+        raw_transcript: str,
+        route_res: Any,
+        session_id: str | None = None,
+        source: str = "voice_confirm",
+        skip_user_msg: bool = False,
+    ) -> dict[str, Any]:
+        """Emit an interactive Confirm / Send-to-Chat / Cancel card for sensitive desktop actions."""
+        sid = session_id or self.get_or_create_active_session_id()
+        if not skip_user_msg:
+            user_msg = self.store.add_message(
+                session_id=sid,
+                role="user",
+                content=raw_transcript,
+                source=source,
+            )
+            self.broadcast({"type": "chat_message", "session_id": sid, "message": user_msg})
+            self.broadcast({"type": "session_updated", "session": self.store.get_session(sid)})
+
+        confirm_id = secrets.token_hex(6)
+        actions = list(getattr(route_res, "actions", []) or [])
+        actions_json = [{"action": a.action, "target": a.target} for a in actions]
+        reason = str(getattr(route_res, "reason", "confirmation_required"))
+        confidence = round(float(getattr(route_res, "confidence", 0.75)), 2)
+
+        with self._lock:
+            self._pending_confirmations[confirm_id] = {
+                "confirm_id": confirm_id,
+                "session_id": sid,
+                "original_text": raw_transcript,
+                "actions": actions,
+                "reason": reason,
+                "confidence": confidence,
+            }
+            if len(self._pending_confirmations) > 10:
+                oldest = next(iter(self._pending_confirmations))
+                self._pending_confirmations.pop(oldest, None)
+
+        self.broadcast(
+            {
+                "type": "confirm_required",
+                "confirm_id": confirm_id,
+                "session_id": sid,
+                "original_text": raw_transcript,
+                "reason": reason,
+                "confidence": confidence,
+                "actions": actions_json,
+            }
+        )
+        self.on_pilot_status("THINKING", f"Confirm action ({reason}) or press Esc")
+        return {"confirm_id": confirm_id, "session_id": sid, "reason": reason}
+
+    def resolve_confirmation(self, confirm_id: str, choice: str) -> dict[str, Any]:
+        """Resolve a pending confirm_required card: 'run', 'chat', or 'cancel'."""
+        with self._lock:
+            pending = self._pending_confirmations.pop(confirm_id, None)
+        self.broadcast({"type": "confirm_resolved", "confirm_id": confirm_id, "choice": choice})
+        if pending is None:
+            return {"resolved": False, "reason": "not_found"}
+
+        sid = pending["session_id"]
+        original_text = pending["original_text"]
+        actions = pending["actions"]
+        normalized = choice.strip().lower()
+
+        if normalized == "run":
+            if actions and hasattr(self.pilot, "desktop_commander"):
+                res = self.pilot.desktop_commander.execute_actions(actions, used_llm=False)
+                sys_msg = self.store.add_message(
+                    session_id=sid,
+                    role="system",
+                    content=f"Desktop Commander (confirmed): {res.summary}",
+                    source="desktop_commander",
+                )
+                self.broadcast({"type": "chat_message", "session_id": sid, "message": sys_msg})
+                self.on_pilot_status("IDLE", f"Desktop: {res.summary[:56]}")
+                return {"resolved": True, "choice": "run", "summary": res.summary}
+            ctx = (
+                self.pilot.desktop_commander.route(
+                    original_text,
+                    game_blocklist=self.config.dispatcher.game_blocklist,
+                    workspace_dir=self._effective_workspace_dir(),
+                    mcp_enabled=self.mcp_enabled,
+                    execute_fast=False,
+                ).desktop_context
+                if hasattr(self.pilot, "desktop_commander")
+                else None
+            )
+            self.handle_gui_handoff(
+                raw_transcript=original_text,
+                handoff_prompt=original_text,
+                desktop_context=ctx,
+                session_id=sid,
+                skip_user_msg=True,
+            )
+            return {"resolved": True, "choice": "run", "summary": "Dispatched after confirmation"}
+
+        if normalized == "chat":
+            self.send_user_message_async(
+                session_id=sid,
+                content=original_text,
+                engine=self.active_engine,
+                model=self.active_model,
+                source="confirmed_chat",
+                skip_router=True,
+            )
+            return {"resolved": True, "choice": "chat"}
+
+        self.on_pilot_status("IDLE", "Cancelled desktop action")
+        return {"resolved": True, "choice": "cancel"}
+
+    def on_desktop_command_executed(
+        self,
+        raw_transcript: str,
+        result: Any,
+        stt_ms: float = 0.0,
+        route_confidence: float = 0.95,
+        replay_id: str = "",
+    ) -> None:
         """Record Desktop Commander execution into the active chat feed + brief TTS feedback."""
         session_id = self.get_or_create_active_session_id()
         user_msg = self.store.add_message(
@@ -882,6 +1262,8 @@ class VoiceChatbotController:
             content=raw_transcript,
             source="voice_command",
         )
+        if replay_id:
+            user_msg = dict(user_msg, replay_id=replay_id)
         self.broadcast({"type": "chat_message", "session_id": session_id, "message": user_msg})
         summary = str(getattr(result, "summary", "Desktop command executed"))
         sys_msg = self.store.add_message(
@@ -892,16 +1274,42 @@ class VoiceChatbotController:
         )
         self.broadcast({"type": "chat_message", "session_id": session_id, "message": sys_msg})
         self.broadcast({"type": "session_updated", "session": self.store.get_session(session_id)})
+        self.record_turn_metric(
+            {
+                "stt_ms": round(float(stt_ms), 1),
+                "post_process_ms": 0.0,
+                "route_tier": "fast_path",
+                "route_confidence": round(float(route_confidence), 2),
+                "total_turn_ms": round(float(stt_ms), 1),
+            }
+        )
         if self.auto_read_tts and summary:
             self.speaking_message_id = sys_msg["id"]
             self.pilot.tts.speak(summary)
 
-    def handle_voice_transcript(self, raw_transcript: str, final_text: str) -> bool:
-        """Route completed voice transcription into active chatbot session.
+    def get_recent_context_snippets(self, limit: int = 3) -> list[str]:
+        """Return up to `limit` short recent user/assistant snippets for ASR disambiguation."""
+        sid = self.get_or_create_active_session_id()
+        msgs = self.store.get_messages(sid, limit=12)
+        snippets: list[str] = []
+        for m in msgs:
+            if m["role"] in {"user", "assistant"}:
+                txt = str(m.get("content") or "").strip()
+                if txt:
+                    snippets.append(txt[:120])
+        return snippets[-max(1, int(limit)) :]
 
-        Returns True when handled directly (LM Studio mode), or False when the pilot should
-        still run Antigravity SafeDispatcher (while logging into the active session).
-        """
+    def handle_voice_transcript(
+        self,
+        raw_transcript: str,
+        final_text: str,
+        stt_ms: float = 0.0,
+        post_process_ms: float = 0.0,
+        route_tier: str = "chat",
+        route_confidence: float = 1.0,
+        replay_id: str = "",
+    ) -> bool:
+        """Route completed voice transcription into active chatbot session."""
         session_id = self.get_or_create_active_session_id()
         session = self.store.get_session(session_id)
         engine = (session["mode"] if session else self.active_engine) or self.active_engine
@@ -913,6 +1321,11 @@ class VoiceChatbotController:
                 "raw": raw_transcript,
                 "final": final_text,
                 "changed": raw_transcript.strip() != final_text.strip(),
+                "stt_ms": round(float(stt_ms), 1),
+                "post_process_ms": round(float(post_process_ms), 1),
+                "route_tier": route_tier,
+                "route_confidence": round(float(route_confidence), 2),
+                "replay_id": replay_id,
             }
         )
 
@@ -923,6 +1336,7 @@ class VoiceChatbotController:
             model=self.active_model,
             raw_transcript=raw_transcript,
             source="voice",
+            replay_id=replay_id,
         )
         return True
 
@@ -997,6 +1411,214 @@ class VoiceChatbotController:
             and bool(getattr(self.antigravity_runner, "is_available", False))
         )
 
+    def avatars_dir(self) -> Path:
+        return self.config.paths.temp_dir / "avatars"
+
+    def captures_dir(self) -> Path:
+        return self.config.paths.temp_dir / "captures"
+
+    def capture_screen(self, mode: str = "active_window", max_edge: int = 1280) -> dict[str, Any]:
+        clean_mode = (
+            mode
+            if mode in {"active_window", "primary_monitor", "all_monitors"}
+            else "active_window"
+        )
+        captured = capture_screen_png(
+            captures_dir=self.captures_dir(),
+            mode=clean_mode,  # type: ignore[arg-type]
+            max_edge=max_edge,
+        )
+        return {
+            "capture_id": captured.capture_id,
+            "width": captured.width,
+            "height": captured.height,
+            "mime": captured.mime,
+            "mode": captured.mode,
+            "window_title": captured.window_title,
+            "url": f"/api/vision/{captured.capture_id}",
+        }
+
+    def save_uploaded_capture(self, raw_bytes: bytes) -> dict[str, Any]:
+        captured = save_uploaded_vision_image(self.captures_dir(), raw_bytes)
+        return {
+            "capture_id": captured.capture_id,
+            "width": captured.width,
+            "height": captured.height,
+            "mime": captured.mime,
+            "mode": captured.mode,
+            "window_title": captured.window_title,
+            "url": f"/api/vision/{captured.capture_id}",
+        }
+
+    def read_vision_capture(self, capture_id: str) -> tuple[bytes, str, Path] | None:
+        path = find_vision_capture_file(self.captures_dir(), capture_id)
+        if path is None:
+            return None
+        data = path.read_bytes()
+        mime = detect_vision_image_mime(data) or "image/png"
+        return data, mime, path
+
+    def handle_vision_voice_command(
+        self,
+        raw_transcript: str,
+        vision_mode: str = "active_window",
+        session_id: str | None = None,
+        source: str = "voice_vision",
+    ) -> dict[str, Any]:
+        """Auto-capture screenshot for voice vision request and route with image attached."""
+        sid = session_id or self.get_or_create_active_session_id()
+        image_ids: list[str] = []
+        try:
+            cap = self.capture_screen(mode=vision_mode)
+            image_ids.append(str(cap["capture_id"]))
+        except Exception as exc:
+            logger.warning("Screen capture failed for voice vision request: %s", exc)
+            self.broadcast({"type": "toast", "message": f"Screen capture failed: {exc}"})
+
+        return self.send_user_message_async(
+            session_id=sid,
+            content=raw_transcript,
+            engine=self.active_engine,
+            model=self.active_model,
+            source=source,
+            image_ids=image_ids,
+            skip_router=True,
+        )
+
+    def _memory_block_for_query(self, query_text: str) -> str:
+        """Return compact Companion Memory block (<= max_context_chars) when enabled."""
+        if not self.config.memory.enabled:
+            return ""
+        return self.memory_store.format_memory_context(
+            query_text=query_text,
+            max_chars=self.config.memory.max_context_chars,
+        )
+
+    def handle_save_memory_voice(
+        self,
+        raw_transcript: str,
+        memory_content: str,
+        category: str = "preference",
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist a voice-dictated Companion Memory item and announce confirmation."""
+        sid = session_id or self.get_or_create_active_session_id()
+        user_msg = self.store.add_message(
+            session_id=sid,
+            role="user",
+            content=raw_transcript,
+            source="voice_memory",
+        )
+        self.broadcast({"type": "chat_message", "session_id": sid, "message": user_msg})
+        created = self.memory_store.add_memory(content=memory_content, category=category)
+        ack = f"Saved to Companion Memory [{created['category']}]: {created['content']}"
+        sys_msg = self.store.add_message(
+            session_id=sid,
+            role="system",
+            content=ack,
+            source="companion_memory",
+        )
+        self.broadcast({"type": "chat_message", "session_id": sid, "message": sys_msg})
+        self.broadcast({"type": "memories_updated", "memory": created})
+        self.broadcast({"type": "session_updated", "session": self.store.get_session(sid)})
+        self.on_pilot_status("IDLE", f"Remembered: {created['content'][:48]}")
+        if self.auto_read_tts:
+            self.speaking_message_id = sys_msg["id"]
+            spoken = (
+                f"Đã ghi nhớ: {created['content']}"
+                if self.config.language.startswith("vi")
+                else f"Remembered: {created['content']}"
+            )
+            self.pilot.tts.speak(spoken)
+        return created
+
+    def switch_workspace_profile(self, profile_name: str) -> dict[str, Any]:
+        """Switch active workspace profile, persist to config.local.json, and refresh STT glossary."""
+        key = profile_name.strip()
+        profiles = self.config.ui.workspace_profiles
+        matched_key = next((k for k in profiles if k.lower() == key.lower()), None)
+        if matched_key is None:
+            raise KeyError(f"Workspace profile not found: {profile_name!r}")
+
+        target_dir = str(profiles[matched_key]).strip()
+        self.active_workspace_profile = matched_key
+        self.workspace_dir = target_dir
+        self.config.ui.active_workspace_profile = matched_key
+        self.config.ui.workspace_dir = target_dir
+
+        try:
+            save_local_config_updates(
+                self.config_local_path,
+                {
+                    "ui": {
+                        "active_workspace_profile": matched_key,
+                        "workspace_dir": target_dir,
+                    }
+                },
+            )
+        except Exception as exc:
+            logger.debug("Could not persist workspace profile switch: %s", exc)
+
+        resolved_dir = self._effective_workspace_dir()
+        if hasattr(self.pilot.stt, "set_workspace_dir"):
+            self.pilot.stt.set_workspace_dir(resolved_dir)
+        if hasattr(self.pilot.stt, "_glossary_cache"):
+            self.pilot.stt._glossary_cache.invalidate()
+
+        self.broadcast(self.get_state_snapshot())
+        self.on_pilot_status("IDLE", f"Workspace: {matched_key}")
+        return {
+            "profile": matched_key,
+            "workspace_dir": str(resolved_dir),
+            "workspace_profiles": dict(profiles),
+        }
+
+    def get_avatar_status(self) -> dict[str, Any]:
+        folder = self.avatars_dir()
+        states = {st: (folder / f"{st}.png").is_file() for st in ("idle", "blink", "talk", "think")}
+        return {"states": states, "any_uploaded": any(states.values())}
+
+    def save_avatar_image(self, state: str, raw_bytes: bytes) -> dict[str, Any]:
+        if state not in AVATAR_STATES:
+            raise ValueError(f"Invalid avatar state: {state!r}")
+        if not raw_bytes:
+            raise ValueError("Avatar image payload is empty")
+        if len(raw_bytes) > MAX_AVATAR_BYTES:
+            raise ValueError(f"Avatar image exceeds 5 MB limit ({len(raw_bytes)} bytes)")
+        mime = detect_avatar_image_mime(raw_bytes)
+        if mime is None:
+            raise ValueError("Unsupported image format (expected PNG, WebP, or GIF)")
+
+        folder = self.avatars_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f"{state}.png"
+        tmp = target.with_name(f"{target.name}.tmp.{os.getpid()}")
+        tmp.write_bytes(raw_bytes)
+        os.replace(tmp, target)
+        self.broadcast({"type": "avatar_updated", "state": state, "uploaded": True})
+        return {"state": state, "bytes": len(raw_bytes), "media_type": mime}
+
+    def read_avatar_image(self, state: str) -> tuple[bytes, str] | None:
+        if state not in AVATAR_STATES:
+            raise ValueError(f"Invalid avatar state: {state!r}")
+        target = self.avatars_dir() / f"{state}.png"
+        if not target.is_file():
+            return None
+        data = target.read_bytes()
+        mime = detect_avatar_image_mime(data) or "image/png"
+        return data, mime
+
+    def delete_avatar_image(self, state: str) -> bool:
+        if state not in AVATAR_STATES:
+            raise ValueError(f"Invalid avatar state: {state!r}")
+        target = self.avatars_dir() / f"{state}.png"
+        deleted = False
+        if target.is_file():
+            target.unlink()
+            deleted = True
+        self.broadcast({"type": "avatar_updated", "state": state, "uploaded": False})
+        return deleted
+
     def get_state_snapshot(self) -> dict[str, Any]:
         with self._lock:
             cli_info = getattr(self.antigravity_runner, "cli_info", None)
@@ -1027,11 +1649,19 @@ class VoiceChatbotController:
                 ),
                 "antigravity_cli_name": cli_info.name if cli_info is not None else "",
                 "workspace_dir": str(self._effective_workspace_dir()),
+                "workspace_profiles": dict(self.config.ui.workspace_profiles),
+                "active_workspace_profile": self.active_workspace_profile,
+                "memory_enabled": bool(self.config.memory.enabled),
                 "active_model": self.active_model,
                 "models": list(self.available_models),
                 "active_session_id": self.get_or_create_active_session_id(),
                 "post_process_enabled": bool(self.config.post_process.enabled),
                 "mcp_enabled": self.mcp_enabled,
+                "hands_free": bool(
+                    getattr(getattr(self.pilot, "hands_free", None), "is_active", False)
+                ),
+                "barge_in": bool(self.config.call_mode.barge_in_enabled),
+                "avatar_style": self.config.call_mode.avatar_style,
                 "hotkeys": {
                     "push_to_talk": self.config.hotkeys.push_to_talk,
                     "emergency_stop": self.config.hotkeys.emergency_stop,
@@ -1068,6 +1698,7 @@ class VoiceChatbotController:
                 "voice_en": cfg.tts.voice_en,
                 "rate": cfg.tts.rate,
                 "volume": cfg.tts.volume,
+                "offline_fallback": cfg.tts.offline_fallback,
             },
             "hotkeys": {
                 "push_to_talk": cfg.hotkeys.push_to_talk,
@@ -1095,9 +1726,23 @@ class VoiceChatbotController:
                 "default_engine": self.active_engine,
                 "antigravity_mode": self.antigravity_mode,
                 "workspace_dir": self.workspace_dir,
+                "workspace_profiles": dict(cfg.ui.workspace_profiles),
+                "active_workspace_profile": self.active_workspace_profile,
                 "auto_read_tts": self.auto_read_tts,
                 "show_mini_hud": cfg.ui.show_mini_hud,
                 "app_window_mode": cfg.ui.app_window_mode,
+            },
+            "memory": {
+                "enabled": cfg.memory.enabled,
+                "max_context_chars": cfg.memory.max_context_chars,
+            },
+            "call_mode": {
+                "avatar_style": cfg.call_mode.avatar_style,
+                "hands_free_silence_sec": cfg.call_mode.hands_free_silence_sec,
+                "hands_free_speech_threshold": cfg.call_mode.hands_free_speech_threshold,
+                "hands_free_max_utterance_sec": cfg.call_mode.hands_free_max_utterance_sec,
+                "barge_in_enabled": cfg.call_mode.barge_in_enabled,
+                "barge_in_multiplier": cfg.call_mode.barge_in_multiplier,
             },
         }
 
@@ -1151,7 +1796,15 @@ class VoiceChatbotController:
 
         if isinstance(patch.get("tts"), dict):
             tts_p = patch["tts"]
-            for field_name in ("enabled", "voice_vi", "voice_vi_alt", "voice_en", "rate", "volume"):
+            for field_name in (
+                "enabled",
+                "voice_vi",
+                "voice_vi_alt",
+                "voice_en",
+                "rate",
+                "volume",
+                "offline_fallback",
+            ):
                 if field_name in tts_p:
                     setattr(cfg.tts, field_name, tts_p[field_name])
 
@@ -1214,6 +1867,23 @@ class VoiceChatbotController:
             if "workspace_dir" in ui_p:
                 self.workspace_dir = str(ui_p["workspace_dir"]).strip()
                 cfg.ui.workspace_dir = self.workspace_dir
+                if hasattr(self.pilot.stt, "set_workspace_dir"):
+                    self.pilot.stt.set_workspace_dir(self._effective_workspace_dir())
+            if "workspace_profiles" in ui_p and isinstance(ui_p["workspace_profiles"], dict):
+                cfg.ui.workspace_profiles = {
+                    str(k).strip(): str(v).strip()
+                    for k, v in ui_p["workspace_profiles"].items()
+                    if str(k).strip() and str(v).strip()
+                }
+            if "active_workspace_profile" in ui_p:
+                prof = str(ui_p["active_workspace_profile"]).strip()
+                self.active_workspace_profile = prof
+                cfg.ui.active_workspace_profile = prof
+                if prof and prof in cfg.ui.workspace_profiles:
+                    self.workspace_dir = cfg.ui.workspace_profiles[prof]
+                    cfg.ui.workspace_dir = self.workspace_dir
+                    if hasattr(self.pilot.stt, "set_workspace_dir"):
+                        self.pilot.stt.set_workspace_dir(self._effective_workspace_dir())
             if "auto_read_tts" in ui_p:
                 self.auto_read_tts = bool(ui_p["auto_read_tts"])
                 cfg.ui.auto_read_tts = self.auto_read_tts
@@ -1223,6 +1893,33 @@ class VoiceChatbotController:
                 cfg.ui.show_mini_hud = bool(ui_p["show_mini_hud"])
             if "app_window_mode" in ui_p:
                 cfg.ui.app_window_mode = bool(ui_p["app_window_mode"])
+
+        if isinstance(patch.get("memory"), dict):
+            mem_p = patch["memory"]
+            if "enabled" in mem_p:
+                cfg.memory.enabled = bool(mem_p["enabled"])
+            if "max_context_chars" in mem_p:
+                cfg.memory.max_context_chars = max(120, min(2000, int(mem_p["max_context_chars"])))
+
+        if isinstance(patch.get("call_mode"), dict):
+            cm = patch["call_mode"]
+            if "avatar_style" in cm:
+                cfg.call_mode.avatar_style = str(cm["avatar_style"]).strip().lower()
+            if "hands_free_silence_sec" in cm:
+                cfg.call_mode.hands_free_silence_sec = float(cm["hands_free_silence_sec"])
+            if "hands_free_speech_threshold" in cm:
+                cfg.call_mode.hands_free_speech_threshold = float(cm["hands_free_speech_threshold"])
+            if "hands_free_max_utterance_sec" in cm:
+                cfg.call_mode.hands_free_max_utterance_sec = float(
+                    cm["hands_free_max_utterance_sec"]
+                )
+            if "barge_in_enabled" in cm:
+                cfg.call_mode.barge_in_enabled = bool(cm["barge_in_enabled"])
+            if "barge_in_multiplier" in cm:
+                cfg.call_mode.barge_in_multiplier = float(cm["barge_in_multiplier"])
+            if hasattr(self.pilot, "hands_free"):
+                self.pilot.hands_free.update_config(cfg.call_mode)
+            self.on_pilot_call_state_change()
 
         self.broadcast(self.get_state_snapshot())
         return self.get_editable_config_snapshot()
@@ -1235,6 +1932,9 @@ class VoiceChatbotController:
         model: str | None = None,
         raw_transcript: str = "",
         source: str = "text",
+        image_ids: list[str] | None = None,
+        skip_router: bool = False,
+        replay_id: str = "",
     ) -> dict[str, Any]:
         """Persist user message and execute LM Studio streaming or Antigravity dispatch."""
         session = self.store.get_session(session_id)
@@ -1251,18 +1951,25 @@ class VoiceChatbotController:
             if model:
                 self.active_model = model
 
+        attached_ids = [cid.strip() for cid in (image_ids or []) if cid and cid.strip()][:4]
+        stored_content = content
+        if attached_ids:
+            img_tags = "\n".join(f"![screenshot](/api/vision/{cid})" for cid in attached_ids)
+            stored_content = f"{content}\n\n{img_tags}"
+
         user_msg = self.store.add_message(
             session_id=session_id,
             role="user",
-            content=content,
+            content=stored_content,
             raw_transcript=raw_transcript,
             source=source,
         )
-        self.broadcast({"type": "chat_message", "session_id": session_id, "message": user_msg})
+        ws_user_msg = dict(user_msg, replay_id=replay_id) if replay_id else user_msg
+        self.broadcast({"type": "chat_message", "session_id": session_id, "message": ws_user_msg})
         self.broadcast({"type": "session_updated", "session": self.store.get_session(session_id)})
 
         # Support slash-prefixed Desktop Commander commands or autonomous GUI handoff requests
-        if hasattr(self.pilot, "desktop_commander"):
+        if not skip_router and hasattr(self.pilot, "desktop_commander"):
             if content.lstrip().startswith("/"):
                 threading.Thread(
                     target=self._run_slash_desktop_command,
@@ -1277,6 +1984,8 @@ class VoiceChatbotController:
                     route_res = self.pilot.desktop_commander.route(
                         content,
                         game_blocklist=self.config.dispatcher.game_blocklist,
+                        workspace_dir=self._effective_workspace_dir(),
+                        mcp_enabled=self.mcp_enabled,
                     )
                     if route_res.route == "gui_handoff":
                         threading.Thread(
@@ -1295,24 +2004,42 @@ class VoiceChatbotController:
                         return user_msg
 
         if chosen_engine == "antigravity":
+            ag_prompt = content
+            mem_block = self._memory_block_for_query(content)
+            if mem_block:
+                ag_prompt = f"[{mem_block}]\n\n{ag_prompt}"
+            if attached_ids:
+                resolved_paths: list[str] = []
+                for cid in attached_ids:
+                    try:
+                        found = find_vision_capture_file(self.captures_dir(), cid)
+                        if found is not None:
+                            resolved_paths.append(str(found))
+                    except ValueError:
+                        pass
+                if resolved_paths:
+                    ag_prompt = (
+                        f"{content}\n\n"
+                        f"[Attached screenshot file(s) for inspection: {', '.join(resolved_paths)}]"
+                    )
             if self._should_use_antigravity_cli():
                 threading.Thread(
                     target=self._run_antigravity_cli_stream,
-                    args=(session_id, content),
+                    args=(session_id, ag_prompt),
                     name="agy-cli-stream",
                     daemon=True,
                 ).start()
             else:
                 threading.Thread(
                     target=self._run_antigravity_bridge,
-                    args=(session_id, content),
+                    args=(session_id, ag_prompt),
                     name="agy-bridge-dispatch",
                     daemon=True,
                 ).start()
         else:
             threading.Thread(
                 target=self._run_lm_studio_stream,
-                args=(session_id, model or self.active_model),
+                args=(session_id, model or self.active_model, attached_ids),
                 name="agy-lm-stream",
                 daemon=True,
             ).start()
@@ -1343,10 +2070,21 @@ class VoiceChatbotController:
                 elapsed_ms=elapsed_ms,
             )
             self.broadcast({"type": "chat_message", "session_id": session_id, "message": sys_msg})
-            self.broadcast({"type": "session_updated", "session": self.store.get_session(session_id)})
+            self.broadcast(
+                {"type": "session_updated", "session": self.store.get_session(session_id)}
+            )
             if self.auto_read_tts and res.summary:
                 self.speaking_message_id = sys_msg["id"]
                 self.pilot.tts.speak(res.summary)
+            return
+
+        if route_res.route == "confirm_required":
+            self.request_action_confirmation(
+                raw_transcript=content,
+                route_res=route_res,
+                session_id=session_id,
+                skip_user_msg=True,
+            )
             return
 
         if route_res.route == "gui_handoff":
@@ -1368,10 +2106,16 @@ class VoiceChatbotController:
         else:
             self._run_lm_studio_stream(session_id, model)
 
-    def _run_antigravity_cli_stream(self, session_id: str, content: str) -> None:
+    def _run_antigravity_cli_stream(
+        self,
+        session_id: str,
+        content: str,
+        is_gui_handoff: bool = False,
+    ) -> None:
         """Stream response directly from local agy/antigravity CLI subprocess into chat + TTS."""
         cancel_event = self._begin_generation()
         started = time.perf_counter()
+        first_token_ms = 0.0
         cli_info = getattr(self.antigravity_runner, "cli_info", None)
         cli_name = cli_info.name if cli_info is not None else "agy"
         workspace = self._effective_workspace_dir()
@@ -1398,6 +2142,8 @@ class VoiceChatbotController:
             ):
                 if cancel_event.is_set():
                     break
+                if first_token_ms == 0.0:
+                    first_token_ms = (time.perf_counter() - started) * 1000.0
                 collected.append(chunk)
                 self.broadcast(
                     {
@@ -1414,6 +2160,8 @@ class VoiceChatbotController:
             logger.warning("Antigravity CLI stream failed: %s", exc)
         finally:
             self._finish_generation(cancel_event)
+            if is_gui_handoff:
+                self._set_gui_progress(False, "")
 
         if self.auto_read_tts and tts_gen >= 0 and not cancel_event.is_set():
             tail = sentence_buf.flush()
@@ -1444,55 +2192,104 @@ class VoiceChatbotController:
             }
         )
         self.broadcast({"type": "session_updated", "session": self.store.get_session(session_id)})
+        self.record_turn_metric(
+            {
+                "route_tier": "gui_handoff" if is_gui_handoff else "chat",
+                "llm_first_token_ms": round(first_token_ms, 1),
+                "total_turn_ms": round(elapsed_ms, 1),
+            }
+        )
         if not cancel_event.is_set():
             self.on_pilot_status("IDLE", f"Ready ({self.pilot.stt.backend_label})")
 
-    def _run_antigravity_bridge(self, session_id: str, content: str) -> None:
+    def _run_antigravity_bridge(
+        self,
+        session_id: str,
+        content: str,
+        is_gui_handoff: bool = False,
+    ) -> None:
         started = time.perf_counter()
-        if self._focus_window_fn is not None:
-            focused = self._focus_window_fn()
-            if focused is not None:
-                time.sleep(0.08)
-        result = self.pilot.dispatcher.dispatch(content)
-        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        try:
+            if self._focus_window_fn is not None:
+                focused = self._focus_window_fn()
+                if focused is not None:
+                    time.sleep(0.08)
+            result = self.pilot.dispatcher.dispatch(content)
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
 
-        status_text = (
-            f"Dispatched to Antigravity ({result.status})"
-            if result.status in {"PASTED", "SENT"}
-            else f"Antigravity Bridge: {result.status} ({result.reason})"
-        )
-        if result.status in {"PASTED", "SENT"}:
-            self.on_pilot_status("IDLE", f"{result.status}: {content[:44]}")
-        elif result.status == "CANCELLED":
-            self.on_pilot_status("IDLE", "Cancelled auto-send")
+            status_text = (
+                f"Dispatched to Antigravity ({result.status})"
+                if result.status in {"PASTED", "SENT"}
+                else f"Antigravity Bridge: {result.status} ({result.reason})"
+            )
+            if result.status in {"PASTED", "SENT"}:
+                self.on_pilot_status("IDLE", f"{result.status}: {content[:44]}")
+            elif result.status == "CANCELLED":
+                self.on_pilot_status("IDLE", "Cancelled auto-send")
 
-        sys_msg = self.store.add_message(
-            session_id=session_id,
-            role="system",
-            content=status_text,
-            source="antigravity_bridge",
-            elapsed_ms=elapsed_ms,
-        )
-        self.broadcast({"type": "chat_message", "session_id": session_id, "message": sys_msg})
+            sys_msg = self.store.add_message(
+                session_id=session_id,
+                role="system",
+                content=status_text,
+                source="antigravity_bridge",
+                elapsed_ms=elapsed_ms,
+            )
+            self.broadcast({"type": "chat_message", "session_id": session_id, "message": sys_msg})
+        finally:
+            if is_gui_handoff:
+                self._set_gui_progress(False, "")
 
-    def _run_lm_studio_stream(self, session_id: str, model: str) -> None:
+    def _run_lm_studio_stream(
+        self,
+        session_id: str,
+        model: str,
+        image_ids: list[str] | None = None,
+    ) -> None:
         cancel_event = self._begin_generation()
         started = time.perf_counter()
         self.on_pilot_status("THINKING", f"Streaming from {model}...")
 
         history = self.store.get_messages(session_id, limit=40)
-        api_messages: list[dict[str, str]] = [
+        latest_query = ""
+        for item in reversed(history):
+            if item["role"] == "user":
+                latest_query = str(item.get("content") or "")
+                break
+        sys_prompt = (
+            "You are agy-voice-pilot, a concise, accurate Windows coding assistant. "
+            "Answer clearly in the user's language (Vietnamese or English)."
+        )
+        mem_block = self._memory_block_for_query(latest_query)
+        if mem_block:
+            sys_prompt = f"{sys_prompt}\n\n{mem_block}"
+        api_messages: list[dict[str, Any]] = [
             {
                 "role": "system",
-                "content": (
-                    "You are agy-voice-pilot, a concise, accurate Windows coding assistant. "
-                    "Answer clearly in the user's language (Vietnamese or English)."
-                ),
+                "content": sys_prompt,
             }
         ]
-        for item in history:
-            if item["role"] in {"user", "assistant"}:
-                api_messages.append({"role": item["role"], "content": item["content"]})
+        user_items = [item for item in history if item["role"] in {"user", "assistant"}]
+        for idx, item in enumerate(user_items):
+            content_val: Any = item["content"]
+            # Attach OpenAI multimodal image_url payloads to the latest user turn
+            if image_ids and idx == len(user_items) - 1 and item["role"] == "user":
+                data_urls: list[str] = []
+                for cid in image_ids:
+                    try:
+                        loaded = self.read_vision_capture(cid)
+                        if loaded is not None:
+                            raw_bytes, mime, _path = loaded
+                            data_urls.append(encode_image_data_url(raw_bytes, mime))
+                    except ValueError:
+                        pass
+                if data_urls:
+                    clean_text = re.sub(
+                        r"\n*!\[screenshot\]\(/api/vision/[^)]+\)", "", str(content_val)
+                    ).strip()
+                    content_val = build_multimodal_user_content(
+                        clean_text or "Describe this image.", data_urls
+                    )
+            api_messages.append({"role": item["role"], "content": content_val})
 
         self.broadcast(
             {
@@ -1506,6 +2303,7 @@ class VoiceChatbotController:
         sentence_buf = SentenceStreamBuffer()
         collected: list[str] = []
         error_text: str | None = None
+        first_token_ms = 0.0
 
         try:
             for token in stream_chat_completion(
@@ -1521,6 +2319,8 @@ class VoiceChatbotController:
             ):
                 if cancel_event.is_set():
                     break
+                if first_token_ms == 0.0:
+                    first_token_ms = (time.perf_counter() - started) * 1000.0
                 collected.append(token)
                 self.broadcast(
                     {
@@ -1567,8 +2367,28 @@ class VoiceChatbotController:
             }
         )
         self.broadcast({"type": "session_updated", "session": self.store.get_session(session_id)})
+        self.record_turn_metric(
+            {
+                "route_tier": "chat",
+                "llm_first_token_ms": round(first_token_ms, 1),
+                "total_turn_ms": round(elapsed_ms, 1),
+            }
+        )
         if not cancel_event.is_set():
             self.on_pilot_status("IDLE", f"Ready ({self.pilot.stt.backend_label})")
+
+    def add_glossary_term(self, term: str) -> list[str]:
+        """Add a custom technical term into post_process.glossary atomically and reload."""
+        cleaned = term.strip()
+        if not cleaned:
+            raise ValueError("Glossary term cannot be empty")
+        current = list(self.config.post_process.glossary)
+        if not any(t.lower() == cleaned.lower() for t in current):
+            current.append(cleaned)
+            self.apply_config_patch({"post_process": {"glossary": current}})
+            if hasattr(self.pilot.stt, "_glossary_cache"):
+                self.pilot.stt._glossary_cache.invalidate()
+        return list(self.config.post_process.glossary)
 
     def read_recent_logs(self, tail: int = 200) -> list[str]:
         log_path = self.config.paths.temp_dir / "agy-voice-pilot.log"
@@ -1650,6 +2470,36 @@ class VoiceChatbotController:
             if not val:
                 self.progressive_tts.cancel()
             self.broadcast({"type": "auto_read_tts", "enabled": val})
+        elif action == "toggle_hands_free":
+            desired = cmd.get("enabled")
+            cur = bool(getattr(getattr(self.pilot, "hands_free", None), "is_active", False))
+            target = (not cur) if desired is None else bool(desired)
+            try:
+                self.pilot.set_hands_free(target)
+            except Exception as exc:
+                self.on_pilot_status("BLOCKED", f"Hands-Free mic error: {exc}")
+        elif action == "toggle_barge_in":
+            desired = cmd.get("enabled")
+            target = (
+                not bool(self.config.call_mode.barge_in_enabled)
+                if desired is None
+                else bool(desired)
+            )
+            self.pilot.set_barge_in(target)
+        elif action == "set_avatar_style":
+            style = str(cmd.get("avatar_style") or "").strip().lower()
+            if style in {"mascot", "orb", "pngtuber"}:
+                self.apply_config_patch({"call_mode": {"avatar_style": style}})
+        elif action == "confirm_action":
+            cid = str(cmd.get("confirm_id") or "").strip()
+            choice = str(cmd.get("choice") or "cancel").strip().lower()
+            if cid:
+                threading.Thread(
+                    target=self.resolve_confirmation,
+                    args=(cid, choice),
+                    name="agy-confirm-action",
+                    daemon=True,
+                ).start()
         elif action == "set_engine":
             eng = str(cmd.get("engine") or "antigravity").lower()
             if eng in {"lm_studio", "antigravity"}:
@@ -1670,6 +2520,13 @@ class VoiceChatbotController:
                 with self._lock:
                     self.active_model = model
                 self.broadcast(self.get_state_snapshot())
+        elif action == "switch_workspace_profile":
+            profile = str(cmd.get("profile") or "").strip()
+            if profile:
+                try:
+                    self.switch_workspace_profile(profile)
+                except KeyError as exc:
+                    self.on_pilot_status("BLOCKED", str(exc))
         elif action == "set_active_session":
             sid = str(cmd.get("session_id") or "").strip()
             if sid and self.store.get_session(sid) is not None:
@@ -1690,7 +2547,9 @@ class VoiceChatbotController:
         elif action == "run_macro":
             trigger = str(cmd.get("trigger") or "").strip()
             sid = str(cmd.get("session_id") or self.get_or_create_active_session_id())
-            self.run_macro(trigger=trigger, session_id=sid, engine=cmd.get("engine"), model=cmd.get("model"))
+            self.run_macro(
+                trigger=trigger, session_id=sid, engine=cmd.get("engine"), model=cmd.get("model")
+            )
         elif action == "redispatch_antigravity":
             content = str(cmd.get("content") or "").strip()
             sid = str(cmd.get("session_id") or self.get_or_create_active_session_id())
@@ -1781,10 +2640,17 @@ def create_app(controller: VoiceChatbotController) -> FastAPI:
 
     @app.get("/api/health")
     async def api_health() -> dict[str, Any]:
+        hf = getattr(controller.pilot, "hands_free", None)
         return {
             "status": "ok",
             "version": __version__,
             "stt_backend": controller.pilot.stt.backend_label,
+            "noise_floor_rms": round(float(getattr(hf, "noise_floor_rms", 0.0)), 4)
+            if hf is not None
+            else 0.0,
+            "effective_threshold": round(float(getattr(hf, "effective_threshold", 0.025)), 4)
+            if hf is not None
+            else 0.025,
         }
 
     # ---- Static Desktop UI ----
@@ -1853,6 +2719,193 @@ def create_app(controller: VoiceChatbotController) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    # ---- Authenticated Call Mode (Hands-Free + Custom PNGTuber Avatars) ----
+
+    @app.post("/api/commander/confirm", dependencies=[Depends(require_auth)])
+    async def api_commander_confirm(body: ConfirmActionRequest) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            controller.resolve_confirmation, body.confirm_id, body.choice
+        )
+
+    @app.get("/api/metrics", dependencies=[Depends(require_auth)])
+    async def api_metrics() -> dict[str, Any]:
+        hf = getattr(controller.pilot, "hands_free", None)
+        return {
+            "turns": controller.get_turn_metrics(),
+            "noise_floor_rms": round(float(getattr(hf, "noise_floor_rms", 0.0)), 4)
+            if hf is not None
+            else 0.0,
+            "effective_threshold": round(float(getattr(hf, "effective_threshold", 0.025)), 4)
+            if hf is not None
+            else 0.025,
+        }
+
+    @app.post("/api/glossary/add", dependencies=[Depends(require_auth)])
+    async def api_glossary_add(body: GlossaryAddRequest) -> dict[str, Any]:
+        try:
+            glossary = controller.add_glossary_term(body.term)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"glossary": glossary, "added": body.term.strip()}
+
+    @app.post("/api/call/hands-free", dependencies=[Depends(require_auth)])
+    async def api_call_hands_free(body: HandsFreeRequest | None = None) -> dict[str, Any]:
+        if body is not None and body.barge_in is not None:
+            controller.pilot.set_barge_in(bool(body.barge_in))
+        if body is None or body.enabled is not None:
+            cur = bool(getattr(getattr(controller.pilot, "hands_free", None), "is_active", False))
+            target = (not cur) if (body is None or body.enabled is None) else bool(body.enabled)
+            try:
+                await asyncio.to_thread(controller.pilot.set_hands_free, target)
+            except Exception as exc:
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return {
+            "hands_free": bool(
+                getattr(getattr(controller.pilot, "hands_free", None), "is_active", False)
+            ),
+            "barge_in": bool(controller.config.call_mode.barge_in_enabled),
+            "avatar_style": controller.config.call_mode.avatar_style,
+        }
+
+    @app.get("/api/avatar/status", dependencies=[Depends(require_auth)])
+    async def api_avatar_status() -> dict[str, Any]:
+        return controller.get_avatar_status()
+
+    @app.post("/api/avatar/{state}", dependencies=[Depends(require_auth)])
+    async def api_avatar_upload(state: str, request: Request) -> dict[str, Any]:
+        raw = await request.body()
+        try:
+            return controller.save_avatar_image(state.strip().lower(), raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/avatar/{state}", dependencies=[Depends(require_auth)])
+    async def api_avatar_get(state: str) -> Response:
+        try:
+            result = controller.read_avatar_image(state.strip().lower())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if result is None:
+            raise HTTPException(status_code=404, detail=f"Avatar state '{state}' not uploaded")
+        data, mime = result
+        return Response(content=data, media_type=mime, headers={"Cache-Control": "no-store"})
+
+    @app.delete("/api/avatar/{state}", dependencies=[Depends(require_auth)])
+    async def api_avatar_delete(state: str) -> dict[str, Any]:
+        try:
+            deleted = controller.delete_avatar_image(state.strip().lower())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"deleted": deleted, "state": state.strip().lower()}
+
+    # ---- Authenticated Screen Vision Capture & Image Upload ----
+
+    @app.post("/api/vision/capture", dependencies=[Depends(require_auth)])
+    async def api_vision_capture(body: VisionCaptureRequest | None = None) -> dict[str, Any]:
+        req_mode = body.mode if body is not None else "active_window"
+        req_edge = body.max_edge if body is not None else 1280
+        try:
+            return await asyncio.to_thread(controller.capture_screen, req_mode, req_edge)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Screen capture failed: {exc}") from exc
+
+    @app.post("/api/vision/upload", dependencies=[Depends(require_auth)])
+    async def api_vision_upload(request: Request) -> dict[str, Any]:
+        raw = await request.body()
+        try:
+            return controller.save_uploaded_capture(raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/vision/{capture_id}", dependencies=[Depends(require_auth)])
+    async def api_vision_get(capture_id: str) -> Response:
+        try:
+            found = controller.read_vision_capture(capture_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if found is None:
+            raise HTTPException(status_code=404, detail="Capture not found")
+        data, mime, _path = found
+        return Response(
+            content=data, media_type=mime, headers={"Cache-Control": "private, max-age=3600"}
+        )
+
+    # ---- Authenticated Companion Memory & Workspace Profiles ----
+
+    @app.get("/api/memories", dependencies=[Depends(require_auth)])
+    async def api_list_memories(
+        category: str = Query(default=""),
+        q: str = Query(default=""),
+    ) -> dict[str, Any]:
+        return {
+            "memories": controller.memory_store.list_memories(category=category, query=q),
+            "enabled": bool(controller.config.memory.enabled),
+        }
+
+    @app.post("/api/memories", dependencies=[Depends(require_auth)])
+    async def api_create_memory(body: MemoryCreateRequest) -> dict[str, Any]:
+        try:
+            created = controller.memory_store.add_memory(
+                content=body.content,
+                category=body.category,
+                pinned=body.pinned,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        controller.broadcast({"type": "memories_updated", "memory": created})
+        return {"memory": created}
+
+    @app.patch("/api/memories/{memory_id}", dependencies=[Depends(require_auth)])
+    async def api_update_memory(memory_id: int, body: MemoryUpdateRequest) -> dict[str, Any]:
+        try:
+            updated = controller.memory_store.update_memory(
+                memory_id=memory_id,
+                content=body.content,
+                category=body.category,
+                pinned=body.pinned,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Memory not found")
+        controller.broadcast({"type": "memories_updated", "memory": updated})
+        return {"memory": updated}
+
+    @app.delete("/api/memories/{memory_id}", dependencies=[Depends(require_auth)])
+    async def api_delete_memory(memory_id: int) -> dict[str, Any]:
+        deleted = controller.memory_store.delete_memory(memory_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Memory not found")
+        controller.broadcast({"type": "memories_updated", "deleted_id": memory_id})
+        return {"deleted": True, "id": memory_id}
+
+    @app.post("/api/workspace/profile", dependencies=[Depends(require_auth)])
+    async def api_switch_workspace_profile(body: WorkspaceProfileSwitchRequest) -> dict[str, Any]:
+        try:
+            return controller.switch_workspace_profile(body.profile)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    # ---- Authenticated Voice Audio Replay & Discovered Desktop Apps ----
+
+    @app.get("/api/audio/replay/{turn_id}", dependencies=[Depends(require_auth)])
+    async def api_audio_replay(turn_id: str) -> Response:
+        try:
+            wav_bytes = controller.get_voice_audio(turn_id.strip())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if wav_bytes is None:
+            raise HTTPException(status_code=404, detail="Audio clip not found or evicted")
+        return Response(
+            content=wav_bytes,
+            media_type="audio/wav",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/desktop/apps", dependencies=[Depends(require_auth)])
+    async def api_desktop_apps() -> dict[str, Any]:
+        return {"apps": controller.list_discovered_desktop_apps()}
+
     @app.get("/api/logs", dependencies=[Depends(require_auth)])
     async def api_logs(tail: int = Query(default=200, ge=1, le=1000)) -> dict[str, Any]:
         return {"lines": controller.read_recent_logs(tail=tail)}
@@ -1916,6 +2969,7 @@ def create_app(controller: VoiceChatbotController) -> FastAPI:
                 model=body.model,
                 raw_transcript=body.raw_transcript,
                 source=body.source,
+                image_ids=body.image_ids,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

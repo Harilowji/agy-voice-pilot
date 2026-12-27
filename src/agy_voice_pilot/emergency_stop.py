@@ -241,7 +241,12 @@ def terminate_windows_mcp_processes(
                 try:
                     c_pid = int(child.pid)
                     c_name = child.name()
-                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, ValueError):
+                except (
+                    psutil.NoSuchProcess,
+                    psutil.AccessDenied,
+                    psutil.ZombieProcess,
+                    ValueError,
+                ):
                     continue
                 if c_pid == my_pid or c_pid in seen_pids:
                     continue
@@ -480,7 +485,9 @@ class EmergencyStopController:
             if self.config.send_ctrl_c_on_stop and self.send_ctrl_c_fn is not None:
                 try:
                     should_send = (
-                        True if self.is_ctrl_c_target_fn is None else bool(self.is_ctrl_c_target_fn())
+                        True
+                        if self.is_ctrl_c_target_fn is None
+                        else bool(self.is_ctrl_c_target_fn())
                     )
                     if should_send:
                         ctrl_c_sent = bool(self.send_ctrl_c_fn())

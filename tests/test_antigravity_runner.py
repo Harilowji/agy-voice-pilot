@@ -122,7 +122,9 @@ def _build_antigravity_stack(
 
 
 def test_detect_and_build_cli_command(tmp_path: Path) -> None:
-    info = detect_antigravity_cli(which_fn=lambda name: r"C:\bin\agy.exe" if name == "agy" else None)
+    info = detect_antigravity_cli(
+        which_fn=lambda name: r"C:\bin\agy.exe" if name == "agy" else None
+    )
     assert info is not None
     assert info.name == "agy"
     assert info.supports_print is True
@@ -194,7 +196,9 @@ def test_antigravity_cli_streaming_and_progressive_tts(repo_root: Path, tmp_path
             json={"patch": {"ui": {"workspace_dir": str(workspace)}}},
         )
         assert r_patch.status_code == 200
-        assert json.loads(local_cfg.read_text(encoding="utf-8"))["ui"]["workspace_dir"] == str(workspace)
+        assert json.loads(local_cfg.read_text(encoding="utf-8"))["ui"]["workspace_dir"] == str(
+            workspace
+        )
 
         sess = client.post(
             "/api/sessions",
@@ -228,7 +232,9 @@ def test_antigravity_cli_streaming_and_progressive_tts(repo_root: Path, tmp_path
         assert captured_cwds == [str(workspace.resolve())]
         assert "--add-dir" in captured_cmds[0]
 
-        msgs = client.get(f"/api/sessions/{sess['id']}/messages", headers=headers).json()["messages"]
+        msgs = client.get(f"/api/sessions/{sess['id']}/messages", headers=headers).json()[
+            "messages"
+        ]
         assert len(msgs) == 2
         assert msgs[1]["role"] == "assistant"
         assert msgs[1]["source"] == "antigravity_cli:agy"
@@ -270,7 +276,9 @@ def test_estop_kills_active_antigravity_cli_subprocess_immediately(
         kill_tree_fn=_fake_kill_tree,
     )
 
-    cfg = load_config(project_root=repo_root, local_path=tmp_path / "missing.json", env={}, create_dirs=False)
+    cfg = load_config(
+        project_root=repo_root, local_path=tmp_path / "missing.json", env={}, create_dirs=False
+    )
     cfg.emergency_stop.beep_on_stop = False
     cfg.emergency_stop.send_ctrl_c_on_stop = False
 

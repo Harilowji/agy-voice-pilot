@@ -81,7 +81,9 @@ def _make_commander(
 
     commander = DesktopCommander(
         config=cfg,
-        post_process_config=PostProcessConfig(model="qwen/qwen3-14b", base_url="http://localhost:1234/v1"),
+        post_process_config=PostProcessConfig(
+            model="qwen/qwen3-14b", base_url="http://localhost:1234/v1"
+        ),
         start_menu_roots=[start_menu],
         launch_fn=lambda spec: (calls["launch"].append(spec), (True, f"Opened {spec}"))[1],
         focus_fn=lambda target: (
@@ -92,7 +94,11 @@ def _make_commander(
         media_fn=lambda media: (calls["media"].append(media), (True, f"Media {media}"))[1],
         close_window_fn=close_window_fn or (lambda hwnd: (calls["close"].append(hwnd), True)[1]),
         get_window_fn=get_window_fn
-        or (lambda: WindowInfo(pid=999, process_name="notepad.exe", title="Untitled - Notepad", hwnd=99)),
+        or (
+            lambda: WindowInfo(
+                pid=999, process_name="notepad.exe", title="Untitled - Notepad", hwnd=99
+            )
+        ),
         llm_opener_fn=llm_opener_fn,
     )
     return commander, calls
@@ -314,7 +320,10 @@ def test_desktop_commander_config_patch_and_slash_command_via_web_api(
     pilot.tts.stop_immediately = lambda: None  # type: ignore[method-assign]
 
     launched: list[str] = []
-    pilot.desktop_commander._launch_fn = lambda spec: (launched.append(spec), (True, f"Opened {spec}"))[1]
+    pilot.desktop_commander._launch_fn = lambda spec: (
+        launched.append(spec),
+        (True, f"Opened {spec}"),
+    )[1]
 
     store = ChatStore(cfg.paths.temp_dir / "chat_history.db")
     token = "dc-web-token-001"
@@ -343,9 +352,13 @@ def test_desktop_commander_config_patch_and_slash_command_via_web_api(
         )
         assert r_patch.status_code == 200
         saved = json.loads(local_cfg.read_text(encoding="utf-8"))
-        assert saved["desktop_commander"]["links"]["mudae"] == "discord://discord.com/channels/999/888"
+        assert (
+            saved["desktop_commander"]["links"]["mudae"] == "discord://discord.com/channels/999/888"
+        )
 
-        sess = client.post("/api/sessions", headers=headers, json={"title": "DC Chat"}).json()["session"]
+        sess = client.post("/api/sessions", headers=headers, json={"title": "DC Chat"}).json()[
+            "session"
+        ]
         r_cmd = client.post(
             f"/api/sessions/{sess['id']}/messages",
             headers=headers,
@@ -355,8 +368,12 @@ def test_desktop_commander_config_patch_and_slash_command_via_web_api(
         time.sleep(0.15)
         assert launched == ["discord://discord.com/channels/999/888"]
 
-        msgs = client.get(f"/api/sessions/{sess['id']}/messages", headers=headers).json()["messages"]
-        assert any(m["source"] == "desktop_commander" and "Opened mudae" in m["content"] for m in msgs)
+        msgs = client.get(f"/api/sessions/{sess['id']}/messages", headers=headers).json()[
+            "messages"
+        ]
+        assert any(
+            m["source"] == "desktop_commander" and "Opened mudae" in m["content"] for m in msgs
+        )
 
     controller.shutdown()
     store.close()
@@ -478,7 +495,11 @@ def test_mcp_status_toggle_auth_and_gui_handoff_mcp_warning(
         mcp_calls.append(list(args))
         if "-Enable" in args:
             mcp_state["enabled"] = True
-            return 0, "STATUS: ENABLED\nCONFIG: C:\\mock\\mcp_config.json\nBACKUP: C:\\mock\\bak\n", ""
+            return (
+                0,
+                "STATUS: ENABLED\nCONFIG: C:\\mock\\mcp_config.json\nBACKUP: C:\\mock\\bak\n",
+                "",
+            )
         if "-Disable" in args:
             mcp_state["enabled"] = False
             return 0, "STATUS: DISABLED\nREMOVED: True\nCONFIG: C:\\mock\\mcp_config.json\n", ""
@@ -515,7 +536,9 @@ def test_mcp_status_toggle_auth_and_gui_handoff_mcp_warning(
         assert r_status.json()["status"] == "DISABLED"
 
         # 3. GUI handoff while MCP is OFF emits structured mcp_required WS event
-        sess = client.post("/api/sessions", headers=headers, json={"title": "GUI Test"}).json()["session"]
+        sess = client.post("/api/sessions", headers=headers, json={"title": "GUI Test"}).json()[
+            "session"
+        ]
         with client.websocket_connect(f"/ws?token={token}") as ws:
             assert ws.receive_json()["type"] == "state"
 

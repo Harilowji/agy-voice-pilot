@@ -17,6 +17,7 @@ from .config import AppConfig, ensure_utf8_stdio, load_config
 from .desktop_commander import DesktopCommander
 from .dispatcher import SafeDispatcher, get_clipboard_text, send_ctrl_c
 from .emergency_stop import EmergencyStopController, EmergencyStopResult, MouseCornerFailsafe
+from .hands_free import HandsFreeCallController
 from .hotkeys import HotkeyMatcher
 from .hud import VoicePilotHUD
 from .instance_guard import SingleInstanceGuard
@@ -92,6 +93,7 @@ class VoicePilotApp:
             sample_rate=config.stt.sample_rate,
             on_level=self._on_audio_level,
             input_device=config.stt.input_device,
+            on_device_fallback=self._on_mic_device_fallback,
         )
         self.stt = WhisperSTTEngine(config)
         self.post_processor = LocalLLMPostProcessor(config.post_process)
@@ -111,7 +113,22 @@ class VoicePilotApp:
                 "read_clipboard": config.hotkeys.read_clipboard,
             },
         )
-        self.tts = TTSEngine(config, on_speaking_change=self._on_speaking_change)
+        self.tts = TTSEngine(
+            config,
+            on_speaking_change=self._on_speaking_change,
+            on_level=self._on_tts_level,
+        )
+        self.hands_free = HandsFreeCallController(
+            config=config.call_mode,
+            sample_rate=config.stt.sample_rate,
+            get_input_device_fn=lambda: self.recorder.input_device,
+            is_tts_speaking_fn=lambda: self.tts.is_speaking,
+            is_ptt_active_fn=lambda: self._ptt_active,
+            on_utterance=self._process_recorded_audio,
+            on_barge_in=self._on_hands_free_barge_in,
+            on_level=self._on_audio_level,
+            on_speech_state=self._on_hands_free_speech_state,
+        )
         self.dispatcher = SafeDispatcher(
             config.dispatcher,
             on_status=self._set_hud_status,
@@ -119,7 +136,7 @@ class VoicePilotApp:
         )
         self.emergency_stop = EmergencyStopController(
             config=config.emergency_stop,
-            on_cancel_recording=self.recorder.abort,
+            on_cancel_recording=self._abort_all_recording,
             on_cancel_dispatch=self._cancel_pending_actions,
             on_stop_tts=self.tts.stop_immediately,
             on_stopped=self._on_emergency_stopped,
@@ -168,6 +185,42 @@ class VoicePilotApp:
         self.dispatcher.cancel_pending()
         self.desktop_commander.cancel_pending()
 
+    def _abort_all_recording(self) -> None:
+        self.recorder.abort()
+        self.hands_free.stop()
+
+    def _on_tts_level(self, level: float) -> None:
+        if self._web_controller is not None:
+            self._web_controller.on_pilot_tts_level(level)
+
+    def _on_hands_free_barge_in(self) -> None:
+        self.tts.stop_immediately()
+        if self._web_controller is not None:
+            self._web_controller.cancel_generation()
+
+    def _on_hands_free_speech_state(self, speaking_user: bool) -> None:
+        if speaking_user:
+            self._set_hud_status("LISTENING", "Hands-Free listening...")
+        elif not self._ptt_active and self.hands_free.is_active and not self.tts.is_speaking:
+            self._set_hud_status("IDLE", "Hands-Free Call active")
+
+    def set_hands_free(self, enabled: bool) -> bool:
+        if enabled:
+            self.hands_free.start()
+            self._set_hud_status("IDLE", "Hands-Free Call active")
+        else:
+            self.hands_free.stop()
+            self._set_hud_status("IDLE", f"Ready ({self.stt.backend_label})")
+        if self._web_controller is not None:
+            self._web_controller.on_pilot_call_state_change()
+        return self.hands_free.is_active
+
+    def set_barge_in(self, enabled: bool) -> bool:
+        val = self.hands_free.set_barge_in(enabled)
+        if self._web_controller is not None:
+            self._web_controller.on_pilot_call_state_change()
+        return val
+
     def _set_hud_status(self, status: str, detail: str = "") -> None:
         if self.hud is not None:
             self.hud.set_status(status, detail)
@@ -179,6 +232,16 @@ class VoicePilotApp:
             self.hud.set_audio_level(level)
         if self._web_controller is not None:
             self._web_controller.on_pilot_rms(level)
+
+    def _on_mic_device_fallback(self, failed_device: int | str, err: str) -> None:
+        del failed_device, err
+        if self._web_controller is not None:
+            self._web_controller.broadcast(
+                {
+                    "type": "toast",
+                    "message": "Microphone disconnected — switched to system default",
+                }
+            )
 
     def _on_dispatch_countdown(self, preview: str, remaining: float, total: float) -> None:
         if self.hud is not None:
@@ -195,7 +258,9 @@ class VoicePilotApp:
             self._set_hud_status("IDLE", f"Ready ({self.stt.backend_label})")
 
     def _on_new_reply(self, text: str) -> None:
-        logger.info("New reply detected in %s (%d chars)", self.config.paths.reply_file_path, len(text))
+        logger.info(
+            "New reply detected in %s (%d chars)", self.config.paths.reply_file_path, len(text)
+        )
         if self._web_controller is not None:
             self._web_controller.on_antigravity_reply(text)
             return
@@ -203,8 +268,11 @@ class VoicePilotApp:
 
     def _on_emergency_stopped(self, result: EmergencyStopResult) -> None:
         self._ptt_active = False
+        self.hands_free.stop()
         self._on_audio_level(0.0)
+        self._on_tts_level(0.0)
         if self._web_controller is not None:
+            self._web_controller.on_pilot_call_state_change()
             self._web_controller.on_pilot_emergency_stop(result)
         killed_info = f"killed={len(result.killed_pids)}" if result.killed_pids else "no mcp proc"
         self._set_hud_status(
@@ -277,8 +345,9 @@ class VoicePilotApp:
                 return
             self._ptt_active = True
 
-        # Cut TTS if speaking so mic does not record TTS echo
+        # Cut TTS if speaking so mic does not record TTS echo; yield Hands-Free stream cleanly
         self.tts.stop_immediately()
+        self.hands_free.pause_for_ptt()
         try:
             self.recorder.start()
             ptt_label = self.config.hotkeys.push_to_talk.upper()
@@ -287,6 +356,7 @@ class VoicePilotApp:
             with self._lock:
                 self._ptt_active = False
             self._on_audio_level(0.0)
+            self.hands_free.resume_after_ptt()
             logger.error("Failed to start audio capture: %s", exc)
             self._set_hud_status("BLOCKED", f"Mic error: {exc}")
 
@@ -298,6 +368,7 @@ class VoicePilotApp:
 
         audio = self.recorder.stop()
         self._on_audio_level(0.0)
+        self.hands_free.resume_after_ptt()
         if audio.size < int(self.config.stt.sample_rate * 0.15):
             self._set_hud_status("IDLE", "Too short — ignored")
             return
@@ -340,20 +411,43 @@ class VoicePilotApp:
 
     def _process_recorded_audio(self, audio: np.ndarray) -> None:
         self._set_hud_status("THINKING", f"Transcribing ({self.stt.backend_label})...")
+        ws_dir: Path | None = None
+        recent_ctx: list[str] = []
+        if self._web_controller is not None:
+            ws_dir = self._web_controller._effective_workspace_dir()
+            if hasattr(self.stt, "set_workspace_dir"):
+                self.stt.set_workspace_dir(ws_dir)
+            if hasattr(self._web_controller, "get_recent_context_snippets"):
+                recent_ctx = self._web_controller.get_recent_context_snippets(limit=3)
         try:
+            self.stt.last_result = None
             raw_transcript = self.stt.transcribe(audio)
+            stt_res = self.stt.last_result
         except Exception as exc:
             logger.error("STT failed: %s", exc)
             self._set_hud_status("BLOCKED", f"STT error: {exc}")
             return
 
         if not raw_transcript:
-            self._set_hud_status("IDLE", "No speech detected")
+            filtered_reason = stt_res.filtered_reason if stt_res is not None else None
+            detail = (
+                f"Filtered noise ({filtered_reason})" if filtered_reason else "No speech detected"
+            )
+            self._set_hud_status("IDLE", detail)
             return
 
         # 1. Layer 3 Voice Stop Intercept MUST run FIRST!
         if self.emergency_stop.check_voice_transcript(raw_transcript) is not None:
             return
+
+        replay_id = ""
+        if self._web_controller is not None and hasattr(self._web_controller, "store_voice_audio"):
+            try:
+                replay_id = self._web_controller.store_voice_audio(
+                    audio, sample_rate=self.config.stt.sample_rate
+                )
+            except Exception:
+                replay_id = ""
 
         # 2. Local Voice Macros / Control Intent Router (bypass LLM rewriting)
         macro_match = self.voice_macro_router.match(raw_transcript)
@@ -362,25 +456,71 @@ class VoicePilotApp:
             if expanded is None:
                 return
             if self._web_controller is not None:
-                self._web_controller.handle_voice_transcript(raw_transcript, expanded)
+                self._web_controller.handle_voice_transcript(
+                    raw_transcript, expanded, replay_id=replay_id
+                )
                 return
             result = self.dispatcher.dispatch(expanded)
             if result.status in {"PASTED", "SENT"}:
                 self._set_hud_status("IDLE", f"{result.status}: {expanded[:44]}")
             return
 
-        # 3. v0.4.0 2-Tier Desktop Automation Router (Fast Path -> Autonomous GUI Handoff -> Chat)
+        # 3. v0.6.0 Scored Multi-Tier Desktop Automation Router (Fast Path -> Confirm -> GUI Handoff -> Chat)
         route_res = self.desktop_commander.route(
             raw_transcript,
             game_blocklist=self.config.dispatcher.game_blocklist,
+            workspace_dir=ws_dir,
+            mcp_enabled=(
+                getattr(self._web_controller, "mcp_enabled", None)
+                if self._web_controller is not None
+                else None
+            ),
         )
         if route_res.route == "fast_path" and route_res.fast_result is not None:
             desktop_res = route_res.fast_result
             self._set_hud_status("IDLE", f"Desktop: {desktop_res.summary[:56]}")
             if self._web_controller is not None:
-                self._web_controller.on_desktop_command_executed(raw_transcript, desktop_res)
+                self._web_controller.on_desktop_command_executed(
+                    raw_transcript,
+                    desktop_res,
+                    stt_ms=(stt_res.elapsed_ms if stt_res is not None else 0.0),
+                    route_confidence=route_res.confidence,
+                    replay_id=replay_id,
+                )
             elif self.config.tts.enabled and desktop_res.summary:
                 self.tts.speak(desktop_res.summary)
+            return
+
+        if route_res.route == "confirm_required":
+            if self._web_controller is not None:
+                self._web_controller.request_action_confirmation(
+                    raw_transcript=raw_transcript,
+                    route_res=route_res,
+                    source="voice_confirm",
+                )
+                return
+            self._set_hud_status("BLOCKED", f"Confirmation required: {route_res.reason}")
+            return
+
+        if route_res.route == "save_memory" and route_res.memory_content:
+            if self._web_controller is not None:
+                self._web_controller.handle_save_memory_voice(
+                    raw_transcript=raw_transcript,
+                    memory_content=route_res.memory_content,
+                )
+                return
+            self._set_hud_status("IDLE", f"Noted: {route_res.memory_content[:44]}")
+            return
+
+        if route_res.route == "vision_chat":
+            if self._web_controller is not None:
+                self._web_controller.handle_vision_voice_command(
+                    raw_transcript=raw_transcript,
+                    vision_mode=route_res.vision_mode,
+                    source="voice_vision",
+                )
+                return
+            self._set_hud_status("IDLE", "Vision capture requires Desktop App mode")
             return
 
         if route_res.route == "gui_handoff":
@@ -399,13 +539,37 @@ class VoicePilotApp:
 
         # 4. Optional local LLM post-processing -> Web Chatbot or SafeDispatcher
         final_text = raw_transcript
+        post_ms = 0.0
+        stt_ms = stt_res.elapsed_ms if stt_res is not None else 0.0
+        low_conf = bool(stt_res is not None and stt_res.avg_logprob < -0.65)
         if self.config.post_process.enabled:
             self._set_hud_status("THINKING", "Polishing transcript (local LLM)...")
-            post_res = self.post_processor.process(raw_transcript, language=self.config.language)
+            if "process" in self.post_processor.__dict__:
+                post_res = self.post_processor.process(
+                    raw_transcript, language=self.config.language
+                )
+            else:
+                merged_glossary = self.stt.get_merged_glossary(workspace_dir=ws_dir)
+                post_res = self.post_processor.process(
+                    raw_transcript,
+                    language=self.config.language,
+                    recent_context=recent_ctx,
+                    low_confidence=low_conf,
+                    extra_glossary=merged_glossary,
+                )
             final_text = post_res.text
+            post_ms = post_res.elapsed_ms
 
         if self._web_controller is not None:
-            self._web_controller.handle_voice_transcript(raw_transcript, final_text)
+            self._web_controller.handle_voice_transcript(
+                raw_transcript,
+                final_text,
+                stt_ms=stt_ms,
+                post_process_ms=post_ms,
+                route_tier="chat",
+                route_confidence=1.0,
+                replay_id=replay_id,
+            )
             return
 
         result = self.dispatcher.dispatch(final_text)
@@ -464,6 +628,7 @@ class VoicePilotApp:
         self._start_keyboard_listener()
 
         if preload_stt:
+
             def _load() -> None:
                 self._set_hud_status("THINKING", "Loading Whisper model...")
                 try:
@@ -485,6 +650,7 @@ class VoicePilotApp:
         self._stop_voice_guard_thread()
         self.corner_failsafe.stop()
         self.reply_watcher.stop()
+        self.hands_free.stop()
         self.recorder.abort()
         self.tts.stop_immediately()
         if self._kb_listener is not None:
@@ -514,18 +680,42 @@ def build_arg_parser() -> argparse.ArgumentParser:
         prog="agy-voice-pilot",
         description="Windows Desktop Voice Chatbot & 3-layer OS emergency stop for Antigravity.",
     )
-    parser.add_argument("--config-local", type=Path, default=None, help="Path to local override JSON.")
-    parser.add_argument("--mode", choices=["SAFE_PASTE", "AUTO_SEND"], default=None, help="Override dispatch mode.")
-    parser.add_argument("--app", action="store_true", help="Launch Desktop Voice Chatbot App (default).")
-    parser.add_argument("--hud", action="store_true", help="Launch classic floating tkinter HUD only.")
-    parser.add_argument("--web-only", action="store_true", help="Run local chatbot server without opening a window.")
-    parser.add_argument("--mini-hud", action="store_true", help="Also show floating mini-HUD alongside Desktop App.")
-    parser.add_argument("--port", type=int, default=None, help="Preferred localhost port for Desktop App server.")
-    parser.add_argument("--no-hud", action="store_true", help="Run classic pilot headless without floating HUD.")
-    parser.add_argument("--no-preload", action="store_true", help="Skip background Whisper preload on startup.")
-    parser.add_argument("--smoke-hud", action="store_true", help="Launch HUD and auto-close after 1s.")
-    parser.add_argument("--check-stt", action="store_true", help="Load faster-whisper and print backend info.")
-    parser.add_argument("--allow-multiple", action="store_true", help="Allow multiple concurrent instances.")
+    parser.add_argument(
+        "--config-local", type=Path, default=None, help="Path to local override JSON."
+    )
+    parser.add_argument(
+        "--mode", choices=["SAFE_PASTE", "AUTO_SEND"], default=None, help="Override dispatch mode."
+    )
+    parser.add_argument(
+        "--app", action="store_true", help="Launch Desktop Voice Chatbot App (default)."
+    )
+    parser.add_argument(
+        "--hud", action="store_true", help="Launch classic floating tkinter HUD only."
+    )
+    parser.add_argument(
+        "--web-only", action="store_true", help="Run local chatbot server without opening a window."
+    )
+    parser.add_argument(
+        "--mini-hud", action="store_true", help="Also show floating mini-HUD alongside Desktop App."
+    )
+    parser.add_argument(
+        "--port", type=int, default=None, help="Preferred localhost port for Desktop App server."
+    )
+    parser.add_argument(
+        "--no-hud", action="store_true", help="Run classic pilot headless without floating HUD."
+    )
+    parser.add_argument(
+        "--no-preload", action="store_true", help="Skip background Whisper preload on startup."
+    )
+    parser.add_argument(
+        "--smoke-hud", action="store_true", help="Launch HUD and auto-close after 1s."
+    )
+    parser.add_argument(
+        "--check-stt", action="store_true", help="Load faster-whisper and print backend info."
+    )
+    parser.add_argument(
+        "--allow-multiple", action="store_true", help="Allow multiple concurrent instances."
+    )
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging.")
     return parser
 
@@ -543,6 +733,7 @@ def _run_desktop_chatbot_app(
     from .antigravity_runner import AntigravityCliRunner
     from .chat_store import ChatStore
     from .dispatcher import focus_target_window
+    from .tray_icon import TrayCallbacks, WindowsTrayIcon
     from .web_server import (
         VoiceChatbotController,
         create_app,
@@ -605,10 +796,32 @@ def _run_desktop_chatbot_app(
 
     write_runtime_instance(config.paths.temp_dir, pid=os.getpid(), url=app_url, port=port)
     pilot.start_background_services(preload_stt=preload_stt)
+
+    # Native Windows System Tray (gracefully no-op in --web-only / non-Windows / pytest)
+    tray = WindowsTrayIcon(
+        callbacks=TrayCallbacks(
+            on_open_app=lambda: launch_desktop_app_window(
+                url=app_url,
+                app_window_mode=config.ui.app_window_mode,
+            ),
+            on_toggle_call_mode=lambda: controller.broadcast({"type": "toggle_call_mode"}),
+            on_toggle_hands_free=lambda: pilot.set_hands_free(not pilot.hands_free.is_active),
+            on_toggle_mcp=lambda: controller.toggle_mcp(None),
+            on_emergency_stop=lambda: pilot.emergency_stop.trigger(source="system_tray"),
+            on_quit=controller.request_server_shutdown,
+            get_mcp_enabled=lambda: controller.mcp_enabled,
+            get_hands_free=lambda: bool(pilot.hands_free.is_active),
+        ),
+        headless=not open_window,
+    )
+    controller.attach_tray_icon(tray)
+    tray.start()
+
     print(f"agy-voice-pilot Desktop App listening at http://{host}:{port}", flush=True)
     logger.info("Desktop Voice Chatbot listening on http://%s:%d", host, port)
 
     if open_window:
+
         def _open_when_ready() -> None:
             for _ in range(40):
                 if server.started:
@@ -636,6 +849,7 @@ def _run_desktop_chatbot_app(
     except KeyboardInterrupt:
         pass
     finally:
+        tray.stop()
         remove_runtime_instance(config.paths.temp_dir, expected_pid=os.getpid())
         controller.shutdown()
         pilot.stop_background_services()

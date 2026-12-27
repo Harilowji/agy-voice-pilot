@@ -74,7 +74,9 @@ def test_post_processor_success_clean_and_polish_modes() -> None:
         glossary=["pytest", "ruff", "pyproject.toml"],
     )
     processor = LocalLLMPostProcessor(cfg, opener_fn=_fake_opener)
-    res = processor.process("ờm kiểu như chạy pai tét với rắp trên file pai pro ject chấm tom đi", "vi")
+    res = processor.process(
+        "ờm kiểu như chạy pai tét với rắp trên file pai pro ject chấm tom đi", "vi"
+    )
 
     assert res.changed is True
     assert res.fallback_reason is None
@@ -159,7 +161,9 @@ def test_post_processor_fail_open_guards() -> None:
 
     # 5. Runaway output (> max(len * 2.5, 400))
     runaway_text = "Sure! Here is a long explanation. " * 20
-    runaway_payload = json.dumps({"choices": [{"message": {"content": runaway_text}}]}).encode("utf-8")
+    runaway_payload = json.dumps({"choices": [{"message": {"content": runaway_text}}]}).encode(
+        "utf-8"
+    )
     r_runaway = LocalLLMPostProcessor(
         cfg, opener_fn=lambda _r, _t: _FakeHTTPResponse(runaway_payload)
     ).process(raw)

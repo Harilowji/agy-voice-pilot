@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agy-voice-pilot"
-version = "0.4.0"
+version = "1.0.0"
 description = "Two-way voice assistant and OS-level 3-layer emergency-stop pilot for Antigravity and Windows coding agents with windows-mcp."
 readme = "README.md"
 license = { text = "MIT" }
@@ -14,7 +14,7 @@ authors = [
 ]
 keywords = ["antigravity", "voice", "mcp", "windows-mcp", "whisper", "edge-tts", "emergency-stop", "automation"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Win32 (MS Windows)",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",

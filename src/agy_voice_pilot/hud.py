@@ -245,7 +245,14 @@ class VoicePilotHUD:
         detail_label.pack(fill="x", pady=(4, 0))
 
         # Bind dragging on status/meter/detail labels
-        for drag_widget in (container, top_row, dot_canvas, status_label, meter_canvas, detail_label):
+        for drag_widget in (
+            container,
+            top_row,
+            dot_canvas,
+            status_label,
+            meter_canvas,
+            detail_label,
+        ):
             drag_widget.bind("<ButtonPress-1>", self._start_drag)
             drag_widget.bind("<B1-Motion>", self._do_drag)
 

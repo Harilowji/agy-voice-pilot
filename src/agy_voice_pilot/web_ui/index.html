@@ -21,7 +21,7 @@
           </div>
           <div>
             <div class="brand-title">agy-voice-pilot</div>
-            <div class="brand-sub" id="versionTag">v0.4.0 · Local Desktop</div>
+            <div class="brand-sub" id="versionTag">v1.0.0 · Local Desktop</div>
           </div>
         </div>
         <button class="btn btn-primary btn-sm" id="newChatBtn" type="button" aria-label="Start new chat session">
@@ -39,6 +39,10 @@
           <line x1="21" y1="21" x2="16.65" y2="16.65" />
         </svg>
         <input id="sessionSearch" type="search" placeholder="Search sessions..." aria-label="Search chat sessions" autocomplete="off" />
+      </div>
+
+      <div class="workspace-profile-bar hidden" id="workspaceProfileBar">
+        <select id="workspaceProfileSelect" aria-label="Active workspace profile"></select>
       </div>
 
       <div class="sidebar-section-label">Sessions</div>
@@ -97,6 +101,13 @@
         </div>
 
         <div class="topbar-right">
+          <button class="toggle-pill" id="callModeToggleBtn" type="button" title="Switch to Live Voice Call View (Ctrl+Shift+C)" aria-pressed="false">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z" />
+            </svg>
+            <span id="callModeToggleLabel">Call View</span>
+          </button>
+
           <button class="toggle-pill" id="dispatchModeBtn" type="button" title="Toggle SAFE_PASTE / AUTO_SEND">
             <span class="pill-dot"></span>
             <span id="dispatchModeLabel">SAFE_PASTE</span>
@@ -148,14 +159,126 @@
       <!-- Detail sub-bar -->
       <div class="detail-strip" id="detailStrip">
         <span id="detailText">Connecting to local voice pilot...</span>
+        <span class="gui-progress-pill hidden" id="guiProgressPill" role="status" aria-live="polite">
+          <span class="pill-dot"></span>
+          <span id="guiProgressLabel">Running GUI task...</span>
+          <button class="btn btn-ghost btn-xs" id="guiProgressStopBtn" type="button">Stop</button>
+        </span>
         <span class="hotkey-hints" id="hotkeyHints">F9: Push-to-Talk · F12: Emergency Stop · Ctrl+Alt+R: Read Clipboard · Esc: Cancel</span>
       </div>
 
       <!-- Chat Stream -->
       <main class="chat-stream" id="chatStream" aria-label="Conversation messages"></main>
 
+      <!-- Live Animated Voice Call View (v0.5.0) -->
+      <section class="call-view hidden" id="callView" data-status="IDLE" aria-label="Live Voice Call Mode">
+        <div class="call-ambient-glow" aria-hidden="true"></div>
+
+        <div class="call-top-controls">
+          <div class="avatar-switch" role="group" aria-label="Avatar Style">
+            <button class="seg-btn active" type="button" data-avatar-style="mascot" id="avatarStyleMascot">Mascot</button>
+            <button class="seg-btn" type="button" data-avatar-style="orb" id="avatarStyleOrb">Shadow Orb</button>
+            <button class="seg-btn" type="button" data-avatar-style="pngtuber" id="avatarStylePng">PNGTuber</button>
+          </div>
+
+          <button class="btn btn-ghost btn-xs hidden" id="openPngModalBtn" type="button">Customize PNGTuber</button>
+
+          <button class="toggle-pill" id="callHandsFreePill" type="button" aria-pressed="false" title="Toggle 2-way Hands-Free VAD listening">
+            <span class="pill-dot"></span>
+            <span id="callHandsFreeLabel">Hands-Free: OFF</span>
+          </button>
+
+          <button class="toggle-pill" id="callBargeInPill" type="button" aria-pressed="false" title="Allow interrupting AI speech (recommended with headphones only)">
+            <span class="pill-dot"></span>
+            <span id="callBargeInLabel">Barge-In (Headphones): OFF</span>
+          </button>
+        </div>
+
+        <div class="call-stage-wrap">
+          <canvas id="callAvatarCanvas" class="call-avatar-canvas" width="380" height="380" aria-label="Animated AI Voice Companion"></canvas>
+
+          <div class="pngtuber-stage hidden" id="pngtuberStage">
+            <div class="pngtuber-glow" id="pngtuberGlow" aria-hidden="true"></div>
+            <img id="pngtuberImg" class="pngtuber-img hidden" alt="Custom PNGTuber Avatar" />
+            <div class="pngtuber-empty" id="pngtuberEmpty">
+              <p>No PNGTuber images uploaded yet.</p>
+              <button class="btn btn-primary btn-sm" id="emptyUploadPngBtn" type="button">Upload PNGTuber Images</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Subtitles Strip -->
+        <div class="call-subtitles" id="callSubtitles" role="status" aria-live="polite">
+          <div class="call-noise-meter hidden" id="callNoiseMeter" aria-label="Hands-Free mic level versus adaptive noise floor">
+            <span class="noise-label" id="callNoiseLabel">Noise Floor: 0.000 · Thr: 0.025</span>
+            <div class="noise-track">
+              <div class="noise-fill" id="callNoiseFill"></div>
+              <div class="noise-thr-marker" id="callNoiseThrMarker"></div>
+            </div>
+          </div>
+          <div class="confirm-card hidden" id="callConfirmCard" role="alert">
+            <div class="confirm-text" id="callConfirmText">Confirm desktop action?</div>
+            <div class="confirm-actions">
+              <button class="btn btn-primary btn-xs" id="callConfirmRunBtn" type="button">Run Now</button>
+              <button class="btn btn-ghost btn-xs" id="callConfirmChatBtn" type="button">Send to Chat Instead</button>
+              <button class="btn btn-ghost btn-xs" id="callConfirmCancelBtn" type="button">Cancel (Esc)</button>
+            </div>
+          </div>
+          <div class="call-countdown hidden" id="callCountdownBanner">
+            <span id="callCountdownText">AUTO_SEND...</span>
+            <button class="btn btn-ghost btn-xs" id="callCancelCountdownBtn" type="button">Esc Cancel</button>
+          </div>
+          <div class="subtitle-user" id="subtitleUser"></div>
+          <div class="subtitle-assistant" id="subtitleAssistant">Hold F9 or enable Hands-Free to talk live...</div>
+        </div>
+
+        <!-- Bottom Call Control Dock (5 circular buttons) -->
+        <div class="call-dock" role="toolbar" aria-label="Call controls">
+          <button class="dock-btn dock-mic" id="dockMicBtn" type="button" title="Hold or click to speak (F9)" aria-label="Push to talk microphone">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+              <line x1="12" y1="19" x2="12" y2="22" />
+            </svg>
+          </button>
+
+          <button class="dock-btn dock-hf" id="dockHandsFreeBtn" type="button" title="Toggle Hands-Free 2-Way Call" aria-label="Toggle hands-free call mode" aria-pressed="false">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M2 10v3" />
+              <path d="M6 6v11" />
+              <path d="M10 3v18" />
+              <path d="M14 8v7" />
+              <path d="M18 5v13" />
+              <path d="M22 10v3" />
+            </svg>
+          </button>
+
+          <button class="dock-btn dock-tts active" id="dockTtsBtn" type="button" title="Mute or unmute Auto-TTS" aria-label="Toggle voice speech output" aria-pressed="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+              <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+            </svg>
+          </button>
+
+          <button class="dock-btn" id="dockChatBtn" type="button" title="Switch to Chat View (Ctrl+Shift+C)" aria-label="Switch back to chat view">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+            </svg>
+          </button>
+
+          <button class="dock-btn dock-estop" id="dockEstopBtn" type="button" title="3-Layer OS Emergency Stop (F12)" aria-label="Emergency stop">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
+              <polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2" />
+              <line x1="15" y1="9" x2="9" y2="15" />
+              <line x1="9" y1="9" x2="15" y2="15" />
+            </svg>
+          </button>
+        </div>
+      </section>
+
       <!-- Voice Composer Footer -->
-      <footer class="composer-wrap">
+      <footer class="composer-wrap" id="composerWrap">
         <!-- Inline 1.2s AUTO_SEND Countdown Banner -->
         <div class="countdown-banner hidden" id="countdownBanner" role="alert">
           <div class="countdown-top">
@@ -167,7 +290,8 @@
           </div>
         </div>
 
-        <div class="composer-card">
+        <div class="composer-card" id="composerCard">
+          <div class="attachment-strip hidden" id="attachmentStrip" aria-label="Attached screenshots"></div>
           <canvas id="waveformCanvas" class="waveform-canvas" width="420" height="22" aria-hidden="true"></canvas>
 
           <div class="composer-row">
@@ -176,6 +300,13 @@
                 <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
                 <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
                 <line x1="12" y1="19" x2="12" y2="22" />
+              </svg>
+            </button>
+
+            <button class="icon-btn" id="captureScreenBtn" type="button" title="Capture active window screenshot (or paste Ctrl+V)" aria-label="Capture screen">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+                <circle cx="12" cy="13" r="4" />
               </svg>
             </button>
 
@@ -211,6 +342,7 @@
     <div class="drawer-header">
       <div class="drawer-tabs" role="tablist">
         <button class="drawer-tab active" id="tabSettingsBtn" type="button" role="tab" aria-selected="true" data-tab="settings">Settings</button>
+        <button class="drawer-tab" id="tabMemoryBtn" type="button" role="tab" aria-selected="false" data-tab="memory">Memory</button>
         <button class="drawer-tab" id="tabLogsBtn" type="button" role="tab" aria-selected="false" data-tab="logs">Live Logs</button>
       </div>
       <button class="icon-btn" id="closeDrawerBtn" type="button" aria-label="Close drawer">
@@ -222,6 +354,9 @@
     </div>
 
     <div class="drawer-body">
+      <div class="telemetry-pill" id="telemetryPill" aria-live="polite">
+        <span id="telemetryText">Telemetry: waiting for voice turn...</span>
+      </div>
       <!-- Settings Tab -->
       <form id="settingsForm" class="drawer-pane">
         <div class="form-group-title">General &amp; Dispatch</div>
@@ -257,7 +392,7 @@
           </div>
         </label>
 
-        <div class="form-group-title">Antigravity Execution</div>
+        <div class="form-group-title">Antigravity Execution &amp; Workspace Profiles</div>
         <div class="form-grid">
           <label class="field">
             <span>Execution Mode</span>
@@ -271,6 +406,14 @@
             <input type="text" id="cfgWorkspaceDir" placeholder="(current project dir)" />
           </label>
         </div>
+        <label class="field">
+          <span>Workspace Profiles (name = folder path per line)</span>
+          <textarea id="cfgWorkspaceProfiles" rows="3" placeholder="default = ."></textarea>
+        </label>
+        <label class="checkbox-field">
+          <input type="checkbox" id="cfgMemoryEnabled" />
+          <span>Enable Local Companion Memory (injected into chat context)</span>
+        </label>
 
         <div class="form-group-title">Local LLM / Post-Processor</div>
         <label class="checkbox-field">
@@ -367,6 +510,29 @@
         </div>
       </form>
 
+      <!-- Memory Tab -->
+      <div id="memoryPane" class="drawer-pane hidden">
+        <div class="memory-add-box">
+          <div class="form-grid">
+            <select id="memoryCategorySelect" aria-label="Memory category">
+              <option value="preference">preference</option>
+              <option value="project">project</option>
+              <option value="pronunciation">pronunciation</option>
+              <option value="workflow">workflow</option>
+            </select>
+            <label class="checkbox-field" style="margin:0;">
+              <input type="checkbox" id="memoryPinCheck" />
+              <span>Pinned</span>
+            </label>
+          </div>
+          <div class="input-with-btn">
+            <input type="text" id="memoryContentInput" placeholder="e.g., Always run pytest -q before finishing" aria-label="New memory fact" />
+            <button class="btn btn-primary btn-xs" id="addMemoryBtn" type="button">Add</button>
+          </div>
+        </div>
+        <div class="memory-list" id="memoryList" aria-label="Saved companion memories"></div>
+      </div>
+
       <!-- Live Logs Tab -->
       <div id="logsPane" class="drawer-pane hidden">
         <div class="logs-toolbar">
@@ -384,9 +550,78 @@
     </div>
   </aside>
 
+  <!-- Customize PNGTuber Modal -->
+  <div class="modal-backdrop hidden" id="pngModalBackdrop" aria-hidden="true"></div>
+  <div class="modal hidden" id="pngtuberModal" role="dialog" aria-modal="true" aria-label="Customize PNGTuber Avatars">
+    <div class="modal-header">
+      <h3>Customize PNGTuber Avatars</h3>
+      <button class="icon-btn" id="closePngModalBtn" type="button" aria-label="Close PNGTuber customizer">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18" />
+          <line x1="6" y1="6" x2="18" y2="18" />
+        </svg>
+      </button>
+    </div>
+    <p class="modal-hint">Upload PNG, WebP, or GIF sprites (max 5 MB each, saved in local temp_dir/avatars). Optional states fall back cleanly to Idle.</p>
+    <div class="avatar-upload-grid" id="avatarUploadGrid">
+      <div class="avatar-slot" data-slot="idle">
+        <div class="avatar-slot-title">Idle (Required)</div>
+        <div class="avatar-thumb-wrap"><img class="avatar-thumb hidden" id="thumbIdle" alt="Idle preview" /><span class="avatar-placeholder" id="phIdle">Empty</span></div>
+        <div class="avatar-slot-actions">
+          <label class="btn btn-primary btn-xs">Upload<input type="file" accept="image/png,image/webp,image/gif" class="hidden avatar-file-input" data-state="idle" /></label>
+          <button class="btn btn-ghost btn-xs avatar-clear-btn" type="button" data-state="idle">Clear</button>
+        </div>
+      </div>
+      <div class="avatar-slot" data-slot="blink">
+        <div class="avatar-slot-title">Blink (Optional)</div>
+        <div class="avatar-thumb-wrap"><img class="avatar-thumb hidden" id="thumbBlink" alt="Blink preview" /><span class="avatar-placeholder" id="phBlink">Empty</span></div>
+        <div class="avatar-slot-actions">
+          <label class="btn btn-primary btn-xs">Upload<input type="file" accept="image/png,image/webp,image/gif" class="hidden avatar-file-input" data-state="blink" /></label>
+          <button class="btn btn-ghost btn-xs avatar-clear-btn" type="button" data-state="blink">Clear</button>
+        </div>
+      </div>
+      <div class="avatar-slot" data-slot="talk">
+        <div class="avatar-slot-title">Talk (Lip-Sync)</div>
+        <div class="avatar-thumb-wrap"><img class="avatar-thumb hidden" id="thumbTalk" alt="Talk preview" /><span class="avatar-placeholder" id="phTalk">Empty</span></div>
+        <div class="avatar-slot-actions">
+          <label class="btn btn-primary btn-xs">Upload<input type="file" accept="image/png,image/webp,image/gif" class="hidden avatar-file-input" data-state="talk" /></label>
+          <button class="btn btn-ghost btn-xs avatar-clear-btn" type="button" data-state="talk">Clear</button>
+        </div>
+      </div>
+      <div class="avatar-slot" data-slot="think">
+        <div class="avatar-slot-title">Think (Optional)</div>
+        <div class="avatar-thumb-wrap"><img class="avatar-thumb hidden" id="thumbThink" alt="Think preview" /><span class="avatar-placeholder" id="phThink">Empty</span></div>
+        <div class="avatar-slot-actions">
+          <label class="btn btn-primary btn-xs">Upload<input type="file" accept="image/png,image/webp,image/gif" class="hidden avatar-file-input" data-state="think" /></label>
+          <button class="btn btn-ghost btn-xs avatar-clear-btn" type="button" data-state="think">Clear</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Command Palette (Ctrl+K) -->
+  <div class="modal-backdrop hidden" id="paletteBackdrop" aria-hidden="true"></div>
+  <div class="palette-modal hidden" id="commandPaletteModal" role="dialog" aria-modal="true" aria-label="Command palette">
+    <div class="palette-input-wrap">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <circle cx="11" cy="11" r="8" />
+        <line x1="21" y1="21" x2="16.65" y2="16.65" />
+      </svg>
+      <input type="text" id="paletteInput" placeholder="Search actions, sessions, profiles, macros, apps... (Ctrl+K)" autocomplete="off" aria-label="Command palette search" />
+      <kbd>Esc</kbd>
+    </div>
+    <div class="palette-list" id="paletteList" role="listbox" aria-label="Command palette results"></div>
+  </div>
+
+  <!-- Screenshot Click-to-Zoom Lightbox -->
+  <div class="lightbox hidden" id="imageLightbox" role="dialog" aria-modal="true" aria-label="Screenshot preview">
+    <img id="lightboxImg" alt="Zoomed screenshot" />
+  </div>
+
   <!-- Toast feedback -->
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
+  <script src="/static/call_stage.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

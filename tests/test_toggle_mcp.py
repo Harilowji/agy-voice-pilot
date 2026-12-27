@@ -9,7 +9,9 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="PowerShell script requires Windows")
+pytestmark = pytest.mark.skipif(
+    sys.platform != "win32", reason="PowerShell script requires Windows"
+)
 
 
 def _run_toggle(script_path: Path, *extra_args: str) -> subprocess.CompletedProcess[str]:

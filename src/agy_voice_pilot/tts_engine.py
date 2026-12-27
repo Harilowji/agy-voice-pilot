@@ -7,10 +7,16 @@ import hashlib
 import io
 import json
 import logging
+import os
 import queue
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
 import threading
 import time
+import wave
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -253,8 +259,9 @@ async def synthesize_edge_tts_bytes(
     volume: str = "+0%",
     max_attempts: int = 2,
     fallback_voices: tuple[str, ...] = (),
+    timeout_sec: float = 4.0,
 ) -> bytes:
-    """Synthesize speech with edge-tts into in-memory MP3 bytes with retry & voice fallback."""
+    """Synthesize speech with edge-tts into in-memory MP3 bytes with timeout, retry & fallback."""
     candidates: list[tuple[str, str]] = []
     for _ in range(max(1, max_attempts)):
         candidates.append((voice, rate))
@@ -262,24 +269,30 @@ async def synthesize_edge_tts_bytes(
         if alt and alt != voice:
             candidates.append((alt, "+0%"))
 
+    async def _stream_once(cand_voice: str, cand_rate: str) -> bytes:
+        communicator = edge_tts.Communicate(
+            text=text,
+            voice=cand_voice,
+            rate=cand_rate,
+            volume=volume,
+        )
+        buffer = bytearray()
+        async for chunk in communicator.stream():
+            if chunk.get("type") == "audio":
+                data = chunk.get("data")
+                if data:
+                    buffer.extend(data)
+        if buffer:
+            return bytes(buffer)
+        raise RuntimeError("edge-tts returned 0 audio bytes")
+
     last_error: Exception | None = None
     for idx, (cand_voice, cand_rate) in enumerate(candidates, start=1):
         try:
-            communicator = edge_tts.Communicate(
-                text=text,
-                voice=cand_voice,
-                rate=cand_rate,
-                volume=volume,
+            return await asyncio.wait_for(
+                _stream_once(cand_voice, cand_rate),
+                timeout=max(0.5, float(timeout_sec)),
             )
-            buffer = bytearray()
-            async for chunk in communicator.stream():
-                if chunk.get("type") == "audio":
-                    data = chunk.get("data")
-                    if data:
-                        buffer.extend(data)
-            if buffer:
-                return bytes(buffer)
-            raise RuntimeError("edge-tts returned 0 audio bytes")
         except Exception as exc:
             last_error = exc
             if idx < len(candidates):
@@ -295,6 +308,75 @@ async def synthesize_edge_tts_bytes(
     raise last_error
 
 
+def _read_wav_pcm(path: Path) -> tuple[np.ndarray, int]:
+    """Read an uncompressed PCM WAV file into mono float32 PCM + sample rate."""
+    with wave.open(str(path), "rb") as wf:
+        channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        sample_rate = wf.getframerate()
+        raw = wf.readframes(wf.getnframes())
+    if not raw:
+        return np.zeros(0, dtype=np.float32), sample_rate
+    if sampwidth == 2:
+        data = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    elif sampwidth == 1:
+        data = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    else:
+        data = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+    if channels > 1:
+        data = data.reshape(-1, channels).mean(axis=1)
+    return data.astype(np.float32, copy=False), int(sample_rate)
+
+
+def synthesize_windows_offline_pcm(
+    text: str,
+    language: str = "vi",
+    timeout_sec: float = 8.0,
+) -> tuple[np.ndarray, int]:
+    """Zero-dependency Windows offline TTS fallback via System.Speech -> WAV -> mono float32 PCM."""
+    if sys.platform != "win32" or not text.strip():
+        return np.zeros(0, dtype=np.float32), 22050
+
+    ps_exe = shutil.which("powershell.exe") or shutil.which("powershell") or "powershell"
+    fd, wav_name = tempfile.mkstemp(prefix="agy_offline_tts_", suffix=".wav")
+    os.close(fd)
+    wav_path = Path(wav_name)
+
+    ps_script = (
+        "Add-Type -AssemblyName System.Speech; "
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        "$s.Rate = 1; "
+        "$s.SetOutputToWaveFile($env:AGY_TTS_OUT); "
+        "$s.Speak($env:AGY_TTS_TEXT); "
+        "$s.Dispose();"
+    )
+    env = os.environ.copy()
+    env["AGY_TTS_OUT"] = str(wav_path)
+    env["AGY_TTS_TEXT"] = text.strip()
+    env["AGY_TTS_LANG"] = language
+
+    try:
+        completed = subprocess.run(
+            [ps_exe, "-NoProfile", "-Command", ps_script],
+            env=env,
+            capture_output=True,
+            timeout=max(1.0, float(timeout_sec)),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False,
+        )
+        if completed.returncode != 0 or not wav_path.is_file() or wav_path.stat().st_size <= 44:
+            return np.zeros(0, dtype=np.float32), 22050
+        return _read_wav_pcm(wav_path)
+    except Exception as exc:
+        logger.debug("Offline Windows TTS fallback failed: %s", exc)
+        return np.zeros(0, dtype=np.float32), 22050
+    finally:
+        try:
+            wav_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 class TTSEngine:
     """In-process edge-tts engine with phonetic normalization and <20ms immediate audio cut."""
 
@@ -303,16 +385,29 @@ class TTSEngine:
         config: AppConfig,
         normalizer: PhoneticNormalizer | None = None,
         on_speaking_change: Callable[[bool], None] | None = None,
+        on_level: Callable[[float], None] | None = None,
+        offline_synth_fn: Callable[[str, str], tuple[np.ndarray, int]] | None = None,
     ) -> None:
         self.config = config
         self.normalizer = normalizer or PhoneticNormalizer()
         self.on_speaking_change = on_speaking_change
+        self.on_level = on_level
+        self._offline_synth_fn = offline_synth_fn or synthesize_windows_offline_pcm
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._generation = 0
         self._playback_thread: threading.Thread | None = None
         self._is_speaking = False
+        self._smoothed_level = 0.0
+
+    def _emit_level(self, level: float) -> None:
+        cb = self.on_level
+        if cb is not None:
+            try:
+                cb(max(0.0, min(1.0, float(level))))
+            except Exception:
+                pass
 
     @property
     def is_speaking(self) -> bool:
@@ -376,7 +471,7 @@ class TTSEngine:
         block_size: int,
         my_generation: int,
     ) -> bool:
-        """Write PCM blocks to an open OutputStream; returns False if aborted early."""
+        """Write PCM blocks to an open OutputStream with live RMS level emission; returns False if aborted."""
         offset = 0
         total = pcm.shape[0]
         while offset < total:
@@ -385,8 +480,15 @@ class TTSEngine:
                     stream.abort()
                 except Exception:
                     pass
+                self._smoothed_level = 0.0
+                self._emit_level(0.0)
                 return False
             chunk = pcm[offset : offset + block_size]
+            if chunk.size > 0 and self.on_level is not None:
+                rms = float(np.sqrt(np.mean(np.square(chunk))))
+                normalized = min(1.0, rms * 5.0)
+                self._smoothed_level = (0.30 * self._smoothed_level) + (0.70 * normalized)
+                self._emit_level(self._smoothed_level)
             if chunk.shape[0] < block_size:
                 padded = np.zeros(block_size, dtype=np.float32)
                 padded[: chunk.shape[0]] = chunk
@@ -404,9 +506,12 @@ class TTSEngine:
         import sounddevice as sd
 
         if pcm.size == 0 or self._stop_event.is_set() or my_generation != self._generation:
+            self._smoothed_level = 0.0
+            self._emit_level(0.0)
             return
 
-        block_size = max(512, int(sample_rate * 0.04))  # 40ms chunks for fast stop
+        block_size = max(512, int(sample_rate * 0.04))  # 40ms chunks for fast stop + ~25Hz lip-sync
+        self._smoothed_level = 0.0
         self._set_speaking(True)
         try:
             with sd.OutputStream(
@@ -417,6 +522,8 @@ class TTSEngine:
             ) as stream:
                 self._write_pcm_to_stream(stream, pcm, block_size, my_generation)
         finally:
+            self._smoothed_level = 0.0
+            self._emit_level(0.0)
             self._set_speaking(False)
 
     def speak(
@@ -497,9 +604,27 @@ class TTSEngine:
                             return
                         pcm, sample_rate = decode_mp3_bytes_to_pcm(mp3_bytes)
                     except Exception as exc:
-                        prefetch_slots.release()
-                        logger.warning("TTS chunk synthesis failed: %s", exc)
-                        continue
+                        if self.config.tts.offline_fallback and not _is_cancelled():
+                            logger.warning(
+                                "edge-tts failed (%s) — falling back to offline Windows TTS.",
+                                exc,
+                            )
+                            try:
+                                pcm, sample_rate = self._offline_synth_fn(
+                                    chunk_text,
+                                    self.config.language,
+                                )
+                            except Exception as offline_exc:
+                                prefetch_slots.release()
+                                logger.warning("Offline TTS fallback failed: %s", offline_exc)
+                                continue
+                            if pcm.size == 0 or _is_cancelled():
+                                prefetch_slots.release()
+                                continue
+                        else:
+                            prefetch_slots.release()
+                            logger.warning("TTS chunk synthesis failed: %s", exc)
+                            continue
 
                     if not _put_with_cancel((pcm, sample_rate)):
                         prefetch_slots.release()
@@ -572,6 +697,8 @@ class TTSEngine:
                         stream.close()
                     except Exception:
                         pass
+                self._smoothed_level = 0.0
+                self._emit_level(0.0)
                 self._set_speaking(False)
                 producer_thread.join(timeout=0.5)
 
@@ -596,6 +723,8 @@ class TTSEngine:
             sd.stop()
         except Exception:
             pass
+        self._smoothed_level = 0.0
+        self._emit_level(0.0)
         self._set_speaking(False)
 
 

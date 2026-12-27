@@ -517,7 +517,9 @@ class SafeDispatcher:
         decision = self.evaluate_window(window)
 
         if not decision.allowed:
-            self._emit_status("BLOCKED", f"{decision.reason} ({window.process_name or window.title})")
+            self._emit_status(
+                "BLOCKED", f"{decision.reason} ({window.process_name or window.title})"
+            )
             return DispatchResult(status="BLOCKED", reason=decision.reason, window=window)
 
         if decision.mode == "AUTO_SEND":
@@ -568,7 +570,9 @@ class SafeDispatcher:
         if decision.mode == "AUTO_SEND":
             time.sleep(0.05)
             if self._cancel_event.is_set():
-                return DispatchResult(status="CANCELLED", reason="EMERGENCY_CANCELLED", window=window)
+                return DispatchResult(
+                    status="CANCELLED", reason="EMERGENCY_CANCELLED", window=window
+                )
             self._enter_fn()
             result_status: Literal["SENT", "PASTED"] = "SENT"
         else:

@@ -226,7 +226,9 @@ def test_app_pipeline_orders_estop_then_macro_bypassing_llm(repo_root: Path) -> 
         raise AssertionError("LLM must be bypassed for matched voice macros")
 
     app.post_processor.process = _fail_if_llm_called  # type: ignore[method-assign]
-    app.dispatcher.dispatch = lambda text: dispatched.append(text) or types.SimpleNamespace(status="PASTED")  # type: ignore[method-assign]
+    app.dispatcher.dispatch = lambda text: (
+        dispatched.append(text) or types.SimpleNamespace(status="PASTED")
+    )  # type: ignore[method-assign]
 
     # 1. Control intent switches mode without invoking LLM or dispatcher
     app.stt.transcribe = lambda _audio: "bật auto send"  # type: ignore[method-assign]

@@ -38,12 +38,21 @@ DesktopActionType = Literal[
     "window_layout",
     "media_control",
     "close_window",
+    "lock_screen",
 ]
-RouteKind = Literal["fast_path", "gui_handoff", "chat"]
+RouteKind = Literal[
+    "fast_path",
+    "gui_handoff",
+    "confirm_required",
+    "vision_chat",
+    "save_memory",
+    "chat",
+]
 
 ALLOWED_ACTIONS: frozenset[str] = frozenset(
-    {"launch_app", "focus_window", "window_layout", "media_control", "close_window"}
+    {"launch_app", "focus_window", "window_layout", "media_control", "close_window", "lock_screen"}
 )
+DESTRUCTIVE_ACTIONS: frozenset[str] = frozenset({"close_window", "lock_screen"})
 ALLOWED_LAYOUT_TARGETS: frozenset[str] = frozenset(
     {"maximize", "minimize", "snap_left", "snap_right", "move_other_monitor"}
 )
@@ -145,6 +154,17 @@ _COMPOUND_MARKERS: tuple[str, ...] = (
     " và tăng ",
     " and then ",
     " then ",
+    " and snap ",
+    " and move ",
+    " and mute ",
+    " and maximize ",
+    " and minimize ",
+    " and open ",
+    " and close ",
+    " and lock ",
+    " and switch ",
+    " and focus ",
+    " and volume ",
 )
 
 _CODING_HINTS: tuple[str, ...] = (
@@ -152,11 +172,16 @@ _CODING_HINTS: tuple[str, ...] = (
     ".js",
     ".ts",
     ".tsx",
+    ".jsx",
     ".json",
     ".md",
     ".ps1",
     ".yaml",
     ".yml",
+    ".toml",
+    ".html",
+    ".css",
+    ".sql",
     "hàm ",
     "function ",
     "class ",
@@ -166,11 +191,159 @@ _CODING_HINTS: tuple[str, ...] = (
     "pull request",
     "git diff",
     "git commit",
+    "git status",
+    "git push",
     "bug ",
     "debug ",
     "file ",
     "module ",
     "endpoint",
+    "webhook",
+    " api",
+    "api ",
+    "sdk",
+    "oauth",
+    "traceback",
+    "stack trace",
+    "unit test",
+    "devtools",
+    "viết script",
+    "viết code",
+    "viết hàm",
+    "tạo script",
+    "tạo hàm",
+    "tạo class",
+    "sửa lỗi",
+    "sửa bug",
+    "sửa hàm",
+    "sửa file",
+    "mở file",
+    "đọc file",
+    "xem file",
+    "đóng pr",
+    "mở pr",
+    "đóng issue",
+    "mở issue",
+    "mở rộng",
+    "close pr",
+    "open pr",
+    "close issue",
+    "open issue",
+    "write script",
+    "write a script",
+    "write code",
+    "403",
+    "404",
+    "500",
+)
+
+_ANALYTICAL_HINTS: tuple[str, ...] = (
+    "tại sao",
+    "vì sao",
+    "như thế nào",
+    "là gì",
+    "giải thích",
+    "so sánh",
+    "tìm hiểu",
+    "wiki",
+    "documentation",
+    "tutorial",
+    "why does",
+    "how does",
+    "explain ",
+    "what is ",
+    "compare ",
+)
+
+_VISION_TRIGGER_PHRASES: tuple[str, ...] = (
+    "nhìn màn hình",
+    "nhìn vào màn hình",
+    "nhìn trên màn hình",
+    "xem màn hình",
+    "xem trên màn hình",
+    "chụp màn hình và",
+    "chụp màn hình xem",
+    "chụp màn hình giúp",
+    "chụp màn hình rồi",
+    "chụp màn hình đi",
+    "đọc lỗi trên màn hình",
+    "lỗi gì trên màn hình",
+    "đang hiện trên màn hình",
+    "trên màn hình đang hiện",
+    "trên màn hình có lỗi",
+    "trên màn hình bị lỗi",
+    "giải thích màn hình",
+    "look at my screen",
+    "look at the screen",
+    "what is on my screen",
+    "whats on my screen",
+    "what's on my screen",
+    "check my screen",
+    "analyze my screen",
+    "analyze the screen",
+    "see my screen",
+    "take a screenshot and",
+    "screenshot and explain",
+    "error on screen",
+    "error on my screen",
+    "explain the error on screen",
+    "explain this error on screen",
+    "read the error on my screen",
+)
+
+_VISION_CODING_EXCLUSIONS: tuple[str, ...] = (
+    "trong code",
+    "bằng python",
+    "bằng playwright",
+    "bằng powershell",
+    "in python",
+    "using python",
+    "how to take a screenshot",
+    "how do i take a screenshot",
+    "viết hàm",
+    "viết code",
+    "viết script",
+    "tạo hàm",
+    "write a script",
+    "write script",
+    "write code",
+    "capture_screen_png",
+    "bitblt",
+)
+
+_MEMORY_PREFIX_RE = re.compile(
+    r"^(?:hãy\s+|làm ơn\s+)?(?:nhớ giúp tôi là|nhớ giúp mình là|nhớ giùm tui là|nhớ giùm tôi là|"
+    r"nhớ giúp tôi|nhớ giúp mình|nhớ giùm tui|ghi nhớ giúp tôi|ghi nhớ là|ghi nhớ|"
+    r"lưu vào bộ nhớ|lưu bộ nhớ|nhớ rằng|nhớ là|"
+    r"remember that|please remember that|please remember|remember to note that|remember)\s*:?\s*(.+)$",
+    re.IGNORECASE,
+)
+
+_LOCK_SCREEN_PHRASES: frozenset[str] = frozenset(
+    {
+        "khóa màn hình",
+        "khoá màn hình",
+        "khóa máy",
+        "khoá máy",
+        "lock screen",
+        "lock computer",
+        "lock pc",
+    }
+)
+
+_DESTRUCTIVE_CONFIRM_PHRASES: tuple[str, ...] = (
+    "đóng tất cả cửa sổ",
+    "đóng hết cửa sổ",
+    "tắt hết app",
+    "tắt tất cả ứng dụng",
+    "close all windows",
+    "close every window",
+    "xóa lịch sử trình duyệt",
+    "clear browser history",
+    "khởi động lại máy",
+    "restart computer",
+    "tắt máy tính",
+    "shutdown computer",
 )
 
 _DESKTOP_CUES: tuple[str, ...] = (
@@ -522,6 +695,58 @@ class DesktopRouteResult:
     fast_result: DesktopCommandResult | None = None
     handoff_prompt: str = ""
     desktop_context: dict[str, Any] | None = None
+    confidence: float = 1.0
+    actions: list[DesktopAction] = field(default_factory=list)
+    reason: str = ""
+    vision_mode: str = "active_window"
+    memory_content: str = ""
+
+    @property
+    def tier(self) -> RouteKind:
+        return self.route
+
+
+RouteDecision = DesktopRouteResult
+
+
+def detect_vision_request(text: str) -> tuple[bool, Literal["active_window", "primary_monitor"]]:
+    """Recognize VI/EN screen inspection voice commands while excluding coding-about-screenshots."""
+    raw_lower = text.strip().lower()
+    if raw_lower.startswith("/"):
+        raw_lower = raw_lower[1:].strip()
+    norm = normalize_command_text(text)
+    if not norm:
+        return False, "active_window"
+    if any(excl in norm or excl in raw_lower for excl in _VISION_CODING_EXCLUSIONS):
+        return False, "active_window"
+    matched = any(p in norm or p in raw_lower for p in _VISION_TRIGGER_PHRASES)
+    if not matched:
+        return False, "active_window"
+    full_screen_cues = (
+        "toàn màn hình",
+        "cả màn hình",
+        "full screen",
+        "entire screen",
+        "whole screen",
+    )
+    mode: Literal["active_window", "primary_monitor"] = (
+        "primary_monitor" if any(c in norm for c in full_screen_cues) else "active_window"
+    )
+    return True, mode
+
+
+def extract_memory_statement(text: str) -> str | None:
+    """Extract a concise user memory statement from 'nhớ giúp tôi là...' / 'remember that...'."""
+    raw = text.strip()
+    if raw.startswith("/"):
+        raw = raw[1:].strip()
+    match = _MEMORY_PREFIX_RE.match(raw)
+    if not match:
+        return None
+    content = match.group(1).strip().strip(".,;:")
+    if len(content) < 4:
+        return None
+    return content
 
 
 def normalize_command_text(text: str) -> str:
@@ -564,7 +789,9 @@ def scan_start_menu_shortcuts(roots: list[Path] | None = None) -> dict[str, Path
             if appdata:
                 roots.append(Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
             if programdata:
-                roots.append(Path(programdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+                roots.append(
+                    Path(programdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+                )
 
     shortcuts: dict[str, Path] = {}
     for root in roots:
@@ -641,11 +868,15 @@ def _is_voice_pilot_window(win: WindowInfo) -> bool:
 def capture_desktop_context(
     enum_windows_fn: Callable[[], list[WindowInfo]] | None = None,
     get_window_fn: Callable[[], WindowInfo] | None = None,
-    max_windows: int = 18,
+    monitors_fn: Callable[[], list[MonitorRect]] | None = None,
+    workspace_dir: Path | str | None = None,
+    mcp_enabled: bool | None = None,
+    max_windows: int = 15,
 ) -> dict[str, Any]:
-    """Capture a lightweight Live Desktop Context Snapshot excluding agy-voice-pilot itself."""
+    """Capture an enriched Live Desktop Context Snapshot excluding agy-voice-pilot itself."""
     enumerator = enum_windows_fn or _enum_visible_windows
     fg_getter = get_window_fn or get_foreground_window_info
+    mon_getter = monitors_fn or win32_enumerate_monitors
 
     fg_dict: dict[str, Any] | None = None
     try:
@@ -686,9 +917,35 @@ def capture_desktop_context(
     except Exception:
         pass
 
+    monitor_summary: dict[str, Any] = {"count": 0, "primary_resolution": "", "work_areas": []}
+    try:
+        mons = mon_getter()
+        if mons:
+            primary = next((m for m in mons if m.left == 0 and m.top == 0), mons[0])
+            monitor_summary = {
+                "count": len(mons),
+                "primary_resolution": f"{primary.width}x{primary.height}",
+                "work_areas": [
+                    {
+                        "left": m.left,
+                        "top": m.top,
+                        "right": m.right,
+                        "bottom": m.bottom,
+                        "width": m.width,
+                        "height": m.height,
+                    }
+                    for m in mons
+                ],
+            }
+    except Exception:
+        pass
+
     return {
         "foreground": fg_dict,
         "visible_windows": visible,
+        "monitors": monitor_summary,
+        "workspace_dir": str(workspace_dir) if workspace_dir else "",
+        "mcp_enabled": mcp_enabled,
     }
 
 
@@ -697,7 +954,7 @@ def format_gui_handoff_prompt(
     context: dict[str, Any],
     game_blocklist: list[str] | None = None,
 ) -> str:
-    """Wrap an autonomous GUI request with live window snapshot and windows-mcp directives."""
+    """Wrap an autonomous GUI request with live desktop snapshot, monitor info, and windows-mcp directives."""
     fg = context.get("foreground")
     fg_line = (
         f"{fg.get('process_stem') or fg.get('process_name')} — {fg.get('title')}"
@@ -707,22 +964,32 @@ def format_gui_handoff_prompt(
     visible = context.get("visible_windows") or []
     win_lines = [
         f"- {w.get('process_stem') or w.get('process_name')}: {w.get('title')}"
-        for w in visible[:14]
+        for w in visible[:15]
         if isinstance(w, dict)
     ]
     windows_block = "\n".join(win_lines) if win_lines else "- (no visible windows captured)"
-    blocked_sample = ", ".join((game_blocklist or ["VALORANT", "TslGame", "cs2", "RiotClientServices"])[:8])
+    mons = context.get("monitors") or {}
+    mon_count = int(mons.get("count", 0) or 0)
+    mon_res = str(mons.get("primary_resolution") or "")
+    mon_line = f"{mon_count} monitor(s), primary work area {mon_res}" if mon_count else "unknown"
+    ws_line = str(context.get("workspace_dir") or "").strip() or "(default)"
+    mcp_state = context.get("mcp_enabled")
+    mcp_line = "ON" if mcp_state is True else "OFF" if mcp_state is False else "unknown"
+    blocked_sample = ", ".join(
+        (game_blocklist or ["VALORANT", "TslGame", "cs2", "RiotClientServices"])[:8]
+    )
 
     return (
         "[AUTONOMOUS GUI AUTOMATION — windows-mcp]\n"
         f"Live Foreground Window: {fg_line}\n"
+        f"Monitors: {mon_line} | Workspace: {ws_line} | windows-mcp: {mcp_line}\n"
         "Visible Desktop Windows:\n"
         f"{windows_block}\n\n"
         "Execution Directives:\n"
         "1. Use `windows-mcp` tools to complete the user's Windows GUI task step by step.\n"
         f"2. STRICT SAFETY: NEVER inject clicks or keystrokes into anti-cheat games ({blocked_sample}); launching a game shortcut/executable only is allowed.\n"
         "3. Ask confirmation before deleting data, sending external messages/posts, or changing security settings. Stop immediately if cancelled.\n"
-        "4. Reply with a brief 1-2 sentence summary once finished.\n\n"
+        "4. Reply with a concise 1-2 sentence spoken summary once finished.\n\n"
         f"User Request: {user_request.strip()}"
     )
 
@@ -940,7 +1207,9 @@ def win32_send_media_key(action: str) -> tuple[bool, str]:
         events.append(
             _INPUT(
                 type=_INPUT_KEYBOARD,
-                union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)),
+                union=_INPUT_UNION(
+                    ki=_KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
+                ),
             )
         )
         events.append(
@@ -1003,6 +1272,13 @@ def win32_post_close_window(hwnd: int) -> bool:
     return bool(_user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0))
 
 
+def win32_lock_workstation() -> bool:
+    """Lock the current Windows session cleanly (only called after explicit confirmation)."""
+    if sys.platform != "win32":
+        return False
+    return bool(_user32.LockWorkStation())
+
+
 def _is_protected_close_window(win: WindowInfo) -> bool:
     if win.pid == os.getpid():
         return True
@@ -1037,6 +1313,8 @@ class DesktopCommander:
         layout_fn: Callable[[str], tuple[bool, str]] | None = None,
         media_fn: Callable[[str], tuple[bool, str]] | None = None,
         close_window_fn: Callable[[int], bool] | None = None,
+        lock_screen_fn: Callable[[], bool] | None = None,
+        monitors_fn: Callable[[], list[MonitorRect]] | None = None,
         get_window_fn: Callable[[], WindowInfo] | None = None,
         llm_opener_fn: Callable[[Any, float], Any] | None = None,
         on_countdown: Callable[[str, float, float], None] | None = None,
@@ -1047,11 +1325,13 @@ class DesktopCommander:
         self._desktop_roots = desktop_roots
         self._which_fn = which_fn
         self._enum_windows_fn = enum_windows_fn
+        self._monitors_fn = monitors_fn
         self._launch_fn = launch_fn or win32_launch_target
         self._focus_fn = focus_fn or self._default_focus_window
         self._layout_fn = layout_fn or win32_apply_window_layout
         self._media_fn = media_fn or win32_send_media_key
         self._close_window_fn = close_window_fn or win32_post_close_window
+        self._lock_screen_fn = lock_screen_fn or win32_lock_workstation
         self._get_window_fn = get_window_fn or get_foreground_window_info
         self._llm_opener_fn = llm_opener_fn
         self._on_countdown = on_countdown
@@ -1173,10 +1453,22 @@ class DesktopCommander:
     def _has_known_alias(self, target: str) -> bool:
         return self.resolve_launch_target(target) is not None
 
-    def _has_desktop_cue(self, text: str) -> bool:
+    def _is_coding_or_analytical_prompt(self, text: str) -> bool:
+        """Strictly classify software engineering / Q&A prompts so desktop keywords never hijack them."""
         norm = normalize_command_text(text)
-        if any(hint in norm for hint in _CODING_HINTS):
+        if not norm:
             return False
+        padded = f" {norm} "
+        if any(hint in norm or hint in padded for hint in _CODING_HINTS):
+            return True
+        if any(hint in norm or hint in padded for hint in _ANALYTICAL_HINTS):
+            return True
+        return False
+
+    def _has_desktop_cue(self, text: str) -> bool:
+        if self._is_coding_or_analytical_prompt(text):
+            return False
+        norm = normalize_command_text(text)
         padded = f" {norm} "
         if any(cue in padded or cue in norm for cue in _DESKTOP_CUES):
             return True
@@ -1191,6 +1483,9 @@ class DesktopCommander:
         """Fast deterministic VI/EN parser (<20ms). Returns None for compound or non-command text."""
         norm = normalize_command_text(transcript)
         if not norm:
+            return None
+
+        if self._is_coding_or_analytical_prompt(norm):
             return None
 
         # Compound multi-action requests (e.g., "mở Valorant rồi tắt tiếng nhạc") -> let LLM parse
@@ -1212,15 +1507,21 @@ class DesktopCommander:
         if media_target is not None:
             return [DesktopAction(action="media_control", target=media_target)]
 
-        # 3. Exact close window phrases
+        # 3. Exact close window / lock screen phrases
         if stripped in _CLOSE_PHRASES:
             return [DesktopAction(action="close_window", target="")]
+        if stripped in _LOCK_SCREEN_PHRASES:
+            return [DesktopAction(action="lock_screen", target="")]
 
         # 4. Focus window prefix
         focus_match = _FOCUS_PREFIX_RE.match(stripped)
         if focus_match:
             target = _strip_fillers(focus_match.group(1).strip())
-            if target and len(target.split()) <= 4 and not any(h in target for h in _CODING_HINTS):
+            if (
+                target
+                and len(target.split()) <= 4
+                and not self._is_coding_or_analytical_prompt(target)
+            ):
                 return [DesktopAction(action="focus_window", target=target)]
 
         # 5. Launch app / game / link prefix
@@ -1235,9 +1536,6 @@ class DesktopCommander:
             padded_target = f" {target} "
             if any(m in padded_target for m in _MULTISTEP_LAUNCH_MARKERS):
                 return None
-            # Guard against coding sentences like "mở file config.py" unless target matches a known alias
-            if any(h in target for h in _CODING_HINTS) and not self._has_known_alias(target):
-                return None
             if self._has_known_alias(target):
                 return [DesktopAction(action="launch_app", target=target)]
 
@@ -1249,8 +1547,8 @@ class DesktopCommander:
         if not norm:
             return False
 
-        # Never misroute coding/development prompts to GUI automation
-        if any(hint in norm for hint in _CODING_HINTS):
+        # Never misroute coding/analytical prompts to GUI automation
+        if self._is_coding_or_analytical_prompt(norm):
             return False
 
         # Pure compound launch+media commands (e.g. "mở valorant rồi tắt tiếng nhạc") stay on local multi-intent
@@ -1260,7 +1558,9 @@ class DesktopCommander:
 
         has_verb = any(v in padded or norm.startswith(v.strip()) for v in _GUI_INTERACTION_VERBS)
         with self._lock:
-            known_apps = set(self._apps_map) | set(self._start_menu_cache) | set(self._desktop_cache)
+            known_apps = (
+                set(self._apps_map) | set(self._start_menu_cache) | set(self._desktop_cache)
+            )
         has_ui_noun = any(n in norm for n in _GUI_APP_OR_UI_NOUNS) or any(
             len(app) >= 3 and f" {app} " in padded for app in known_apps
         )
@@ -1312,31 +1612,115 @@ class DesktopCommander:
             content = str(parsed["choices"][0]["message"]["content"] or "").strip()
             cleaned = _CODE_FENCE_RE.sub("", _THINK_BLOCK_RE.sub("", content).strip()).strip()
             data = json.loads(cleaned)
-            return isinstance(data, dict) and str(data.get("route", "")).strip().lower() == "gui_automation"
+            return (
+                isinstance(data, dict)
+                and str(data.get("route", "")).strip().lower() == "gui_automation"
+            )
         except Exception:
             return False
+
+    def _requires_confirmation(self, actions: list[DesktopAction]) -> str | None:
+        if any(a.action in DESTRUCTIVE_ACTIONS for a in actions):
+            return "destructive_action"
+        window_ops = sum(
+            1 for a in actions if a.action in {"window_layout", "focus_window", "close_window"}
+        )
+        if window_ops >= 3:
+            return "batch_window_ops"
+        return None
 
     def route(
         self,
         transcript: str,
         game_blocklist: list[str] | None = None,
+        desktop_context: dict[str, Any] | None = None,
+        workspace_dir: Path | str | None = None,
+        mcp_enabled: bool | None = None,
+        execute_fast: bool = True,
     ) -> DesktopRouteResult:
-        """2-Tier Router: Fast Path (<50ms) -> Autonomous GUI Handoff -> Normal Chat."""
+        """Scored Multi-Tier Intent Router: Fast Path -> Confirm Required -> GUI Handoff -> Chat."""
         cleaned = transcript.strip()
         if not self.config.enabled or not cleaned:
-            return DesktopRouteResult(route="chat", original_text=transcript)
+            return DesktopRouteResult(
+                route="chat",
+                original_text=transcript,
+                confidence=1.0,
+                reason="disabled_or_empty",
+            )
+
+        norm = normalize_command_text(cleaned)
+
+        # 0a. Explicit companion memory command ("nhớ giúp tôi là..." / "remember that...")
+        mem_content = extract_memory_statement(cleaned)
+        if mem_content is not None:
+            return DesktopRouteResult(
+                route="save_memory",
+                original_text=transcript,
+                confidence=0.96,
+                reason="voice_save_memory",
+                memory_content=mem_content,
+            )
+
+        # 0b. Explicit Voice Vision command ("nhìn màn hình giúp tôi" / "look at my screen")
+        is_vision, vision_mode = detect_vision_request(cleaned)
+        if is_vision:
+            return DesktopRouteResult(
+                route="vision_chat",
+                original_text=transcript,
+                confidence=0.94,
+                reason="voice_vision_capture",
+                vision_mode=vision_mode,
+            )
+
+        # 0c. Strict coding / analytical exclusion (0% coding-prompt hijack invariant)
+        if self._is_coding_or_analytical_prompt(norm):
+            return DesktopRouteResult(
+                route="chat",
+                original_text=transcript,
+                confidence=0.98,
+                reason="coding_or_analytical_prompt",
+            )
+
+        # 0b. Explicit high-risk/batch destructive desktop phrases -> ALWAYS confirm_required
+        if any(phrase in norm for phrase in _DESTRUCTIVE_CONFIRM_PHRASES):
+            return DesktopRouteResult(
+                route="confirm_required",
+                original_text=transcript,
+                confidence=0.78,
+                actions=[],
+                reason="destructive_or_batch_phrase",
+            )
 
         # Tier 1: Deterministic Fast Path (<50ms, 0 cloud tokens)
         det_actions = self.parse_deterministic(cleaned)
         if det_actions:
-            res = self.execute_actions(det_actions, used_llm=False)
-            return DesktopRouteResult(route="fast_path", original_text=transcript, fast_result=res)
+            confirm_reason = self._requires_confirmation(det_actions)
+            if confirm_reason is not None:
+                return DesktopRouteResult(
+                    route="confirm_required",
+                    original_text=transcript,
+                    confidence=0.92,
+                    actions=det_actions,
+                    reason=confirm_reason,
+                )
+            res = self.execute_actions(det_actions, used_llm=False) if execute_fast else None
+            return DesktopRouteResult(
+                route="fast_path",
+                original_text=transcript,
+                fast_result=res,
+                confidence=0.95,
+                actions=det_actions,
+                reason=f"deterministic:{det_actions[0].action}",
+            )
 
         # Tier 2: Autonomous GUI Handoff (Antigravity + windows-mcp) for multi-step screen/app tasks
         if self.is_gui_automation_request(cleaned):
-            ctx = capture_desktop_context(
+            ctx = desktop_context or capture_desktop_context(
                 enum_windows_fn=self._enum_windows_fn,
                 get_window_fn=self._get_window_fn,
+                monitors_fn=self._monitors_fn,
+                workspace_dir=workspace_dir,
+                mcp_enabled=mcp_enabled,
             )
             prompt = format_gui_handoff_prompt(cleaned, ctx, game_blocklist=game_blocklist)
             return DesktopRouteResult(
@@ -1344,15 +1728,38 @@ class DesktopCommander:
                 original_text=transcript,
                 handoff_prompt=prompt,
                 desktop_context=ctx,
+                confidence=0.88,
+                reason="gui_automation_task",
             )
 
-        # Tier 1b: Optional Local LLM multi-action fast commands (e.g. launch + mute)
+        # Tier 1b: Optional Local LLM multi-action fast commands (e.g. launch + move + volume)
         llm_actions = self.parse_with_local_llm(cleaned)
         if llm_actions:
-            res = self.execute_actions(llm_actions, used_llm=True)
-            return DesktopRouteResult(route="fast_path", original_text=transcript, fast_result=res)
+            confirm_reason = self._requires_confirmation(llm_actions)
+            if confirm_reason is not None:
+                return DesktopRouteResult(
+                    route="confirm_required",
+                    original_text=transcript,
+                    confidence=0.82,
+                    actions=llm_actions,
+                    reason=f"llm_{confirm_reason}",
+                )
+            res = self.execute_actions(llm_actions, used_llm=True) if execute_fast else None
+            return DesktopRouteResult(
+                route="fast_path",
+                original_text=transcript,
+                fast_result=res,
+                confidence=0.88,
+                actions=llm_actions,
+                reason="llm_multi_action",
+            )
 
-        return DesktopRouteResult(route="chat", original_text=transcript)
+        return DesktopRouteResult(
+            route="chat",
+            original_text=transcript,
+            confidence=0.95,
+            reason="default_chat",
+        )
 
     def parse_with_local_llm(self, transcript: str) -> list[DesktopAction] | None:
         """Fail-open Local LLM multi-intent parser using LM Studio OpenAI-compatible API."""
@@ -1407,7 +1814,14 @@ class DesktopCommander:
                 raw_bytes = resp.read()
             parsed_resp = json.loads(raw_bytes.decode("utf-8", errors="replace"))
             content = str(parsed_resp["choices"][0]["message"]["content"] or "").strip()
-        except (TimeoutError, urllib.error.URLError, OSError, KeyError, IndexError, ValueError) as exc:
+        except (
+            TimeoutError,
+            urllib.error.URLError,
+            OSError,
+            KeyError,
+            IndexError,
+            ValueError,
+        ) as exc:
             logger.debug("Desktop Commander LLM parser fail-open: %s", exc)
             return None
 
@@ -1455,7 +1869,11 @@ class DesktopCommander:
         if win.hwnd <= 0:
             return False, "No active window to close", False
         if _is_protected_close_window(win):
-            return False, f"Protected window blocked from close ({win.process_name or win.title})", False
+            return (
+                False,
+                f"Protected window blocked from close ({win.process_name or win.title})",
+                False,
+            )
 
         countdown = max(0.0, float(self.config.close_window_countdown_sec))
         self._cancel_event.clear()
@@ -1485,9 +1903,15 @@ class DesktopCommander:
             return False, "Close aborted (protected window)", False
 
         ok = self._close_window_fn(win.hwnd)
-        return ok, (f"Closed {win.title or win.process_name}" if ok else "Failed to close window"), False
+        return (
+            ok,
+            (f"Closed {win.title or win.process_name}" if ok else "Failed to close window"),
+            False,
+        )
 
-    def execute_actions(self, actions: list[DesktopAction], used_llm: bool = False) -> DesktopCommandResult:
+    def execute_actions(
+        self, actions: list[DesktopAction], used_llm: bool = False
+    ) -> DesktopCommandResult:
         """Execute a validated sequence of whitelisted desktop actions."""
         summaries: list[str] = []
         executed: list[DesktopAction] = []
@@ -1531,6 +1955,12 @@ class DesktopCommander:
                 if was_cancelled:
                     cancelled = True
                     break
+                if ok:
+                    executed.append(act)
+
+            elif act.action == "lock_screen":
+                ok = self._lock_screen_fn()
+                summaries.append("Locked workstation" if ok else "Failed to lock workstation")
                 if ok:
                     executed.append(act)
 

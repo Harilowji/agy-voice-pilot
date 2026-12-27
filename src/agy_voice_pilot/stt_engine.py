@@ -4,22 +4,150 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 import threading
+import time
 import wave
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from .config import AppConfig
-from .post_processor import build_whisper_initial_prompt
+from .post_processor import (
+    WorkspaceGlossaryCache,
+    build_whisper_initial_prompt,
+    merge_domain_glossary,
+)
 
 logger = logging.getLogger(__name__)
 
 
 _DLL_DIR_HANDLES: list[Any] = []
+
+_NORM_HALLUCINATION_RE = re.compile(r"[^\w\sÀ-ỹ]", re.UNICODE)
+
+_PHANTOM_EXACT_PHRASES: frozenset[str] = frozenset(
+    {
+        "cảm ơn các bạn đã xem video",
+        "cảm ơn các bạn đã xem",
+        "cảm ơn các bạn đã theo dõi",
+        "cảm ơn các bạn đã lắng nghe",
+        "cảm ơn đã xem video",
+        "cảm ơn đã xem",
+        "cảm ơn vì đã xem",
+        "hãy đăng ký kênh",
+        "nhớ đăng ký kênh",
+        "đăng ký kênh để không bỏ lỡ",
+        "hãy subscribe cho kênh",
+        "hẹn gặp lại các bạn",
+        "hẹn gặp lại ở video tiếp theo",
+        "chào mừng các bạn đã đến với kênh",
+        "thank you for watching",
+        "thanks for watching",
+        "thank you very much for watching",
+        "thanks for watching my video",
+        "please subscribe",
+        "like and subscribe",
+        "subscribe to my channel",
+        "subscribe to our channel",
+        "amara org",
+        "mbc",
+        "bye bye",
+    }
+)
+
+_PHANTOM_PREFIXES: tuple[str, ...] = (
+    "cảm ơn các bạn đã xem video",
+    "hãy đăng ký kênh",
+    "phụ đề bởi",
+    "vietsub bởi",
+    "biên dịch bởi",
+    "thank you for watching",
+    "thanks for watching",
+    "subtitles by",
+    "translated by",
+    "transcribed by",
+    "captioned by",
+)
+
+
+@dataclass(frozen=True)
+class TranscriptionResult:
+    text: str
+    avg_logprob: float = 0.0
+    no_speech_prob: float = 0.0
+    duration_sec: float = 0.0
+    elapsed_ms: float = 0.0
+    filtered_reason: str | None = None
+
+
+def _has_repetition_loop(tokens: list[str]) -> bool:
+    """Detect degenerate Whisper loops where a 1-word or 2-word unit repeats >= 4 times in a row."""
+    if len(tokens) < 4:
+        return False
+    # 1-word consecutive repeat >= 4
+    run = 1
+    for i in range(1, len(tokens)):
+        if tokens[i] == tokens[i - 1]:
+            run += 1
+            if run >= 4:
+                return True
+        else:
+            run = 1
+    # 2-word consecutive repeat >= 4 (8+ tokens)
+    if len(tokens) >= 8:
+        for start in range(len(tokens) - 7):
+            pair = (tokens[start], tokens[start + 1])
+            repeats = 1
+            idx = start + 2
+            while idx + 1 < len(tokens) and (tokens[idx], tokens[idx + 1]) == pair:
+                repeats += 1
+                if repeats >= 4:
+                    return True
+                idx += 2
+    return False
+
+
+def filter_whisper_hallucination(
+    text: str,
+    avg_logprob: float = 0.0,
+    no_speech_prob: float = 0.0,
+    audio_rms: float = 0.05,
+) -> tuple[str, str | None]:
+    """Filter phantom Whisper captions, silent noise hallucinations, and repetition loops."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return "", "empty"
+
+    norm = re.sub(r"\s+", " ", _NORM_HALLUCINATION_RE.sub(" ", stripped.lower())).strip()
+    if not norm:
+        return "", "punctuation_only"
+
+    # 1. Known VI/EN phantom subtitle / YouTube outro hallucinations
+    if norm in _PHANTOM_EXACT_PHRASES or any(norm.startswith(p) for p in _PHANTOM_PREFIXES):
+        return "", "phantom_phrase"
+    for phrase in _PHANTOM_EXACT_PHRASES:
+        if len(phrase) >= 14 and phrase in norm and len(norm) <= len(phrase) + 18:
+            return "", "phantom_phrase"
+
+    # 2. High no-speech probability combined with low audio RMS energy
+    if float(no_speech_prob) >= 0.78 and float(audio_rms) < 0.012:
+        return "", "low_energy_no_speech"
+
+    # 3. Degenerate token repetition loops
+    tokens = norm.split()
+    if _has_repetition_loop(tokens):
+        return "", "repetition_loop"
+
+    # 4. Ultra-low confidence single stray filler token on near-silence
+    if len(tokens) == 1 and float(avg_logprob) < -1.25 and float(no_speech_prob) >= 0.65:
+        return "", "low_confidence_stray"
+
+    return stripped, None
 
 
 def _register_nvidia_dll_dirs() -> list[Path]:
@@ -58,7 +186,12 @@ def _register_nvidia_dll_dirs() -> list[Path]:
         os.environ["PATH"] = os.pathsep.join(path_parts)
         # Preload core cuBLAS / cuDNN DLLs so CTranslate2's LoadLibrary resolves them immediately
         for bin_dir in added:
-            for dll_name in ("cublasLt64_12.dll", "cublas64_12.dll", "cudnn64_9.dll", "cudnn_ops64_9.dll"):
+            for dll_name in (
+                "cublasLt64_12.dll",
+                "cublas64_12.dll",
+                "cudnn64_9.dll",
+                "cudnn_ops64_9.dll",
+            ):
                 dll_path = bin_dir / dll_name
                 if dll_path.is_file():
                     try:
@@ -88,6 +221,34 @@ class WhisperSTTEngine:
         self.active_device: str = "unloaded"
         self.active_compute_type: str = "unloaded"
         self.fallback_reason: str | None = None
+        self._glossary_cache = WorkspaceGlossaryCache(ttl_sec=60.0)
+        self._workspace_dir: Path | None = None
+        self._open_window_stems: tuple[str, ...] = ()
+        self.last_result: TranscriptionResult | None = None
+
+    def set_workspace_dir(self, workspace_dir: Path | None) -> None:
+        self._workspace_dir = workspace_dir
+        self._glossary_cache.invalidate()
+
+    def set_open_window_stems(self, stems: Sequence[str]) -> None:
+        self._open_window_stems = tuple(stems)
+
+    def get_merged_glossary(
+        self,
+        workspace_dir: Path | None = None,
+        open_window_stems: Sequence[str] = (),
+    ) -> list[str]:
+        target_ws = workspace_dir if workspace_dir is not None else self._workspace_dir
+        ws_terms = (
+            self._glossary_cache.get(target_ws, max_terms=32) if target_ws is not None else []
+        )
+        stems = open_window_stems if open_window_stems else self._open_window_stems
+        return merge_domain_glossary(
+            self.config.post_process.glossary,
+            open_window_stems=stems,
+            workspace_terms=ws_terms,
+            max_terms=45,
+        )
 
     @property
     def is_loaded(self) -> bool:
@@ -171,17 +332,23 @@ class WhisperSTTEngine:
             logger.info("Loaded faster-whisper on %s", self.backend_label)
             return self.backend_label
 
-    def _run_transcribe(
+    def _run_transcribe_raw(
         self,
         audio: np.ndarray | str,
         language: str | None = None,
         initial_prompt: str | None = None,
         vad_filter: bool | None = None,
-    ) -> str:
+        workspace_dir: Path | None = None,
+        open_window_stems: Sequence[str] = (),
+    ) -> tuple[str, float, float]:
         lang = language or self.config.language
         if initial_prompt is None:
             base_prompt = self.config.stt.initial_prompt or self.config.active_initial_prompt
-            prompt = build_whisper_initial_prompt(base_prompt, self.config.post_process.glossary)
+            merged_glossary = self.get_merged_glossary(
+                workspace_dir=workspace_dir,
+                open_window_stems=open_window_stems,
+            )
+            prompt = build_whisper_initial_prompt(base_prompt, merged_glossary)
         else:
             prompt = initial_prompt
         use_vad = self.config.stt.vad_filter if vad_filter is None else vad_filter
@@ -192,41 +359,75 @@ class WhisperSTTEngine:
             vad_filter=use_vad,
             initial_prompt=prompt or None,
         )
-        parts = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
-        return " ".join(parts).strip()
+        parts: list[str] = []
+        logprobs: list[float] = []
+        no_speech_probs: list[float] = []
+        for seg in segments:
+            seg_text = getattr(seg, "text", "") or ""
+            if seg_text.strip():
+                parts.append(seg_text.strip())
+            lp = getattr(seg, "avg_logprob", None)
+            if lp is not None:
+                logprobs.append(float(lp))
+            nsp = getattr(seg, "no_speech_prob", None)
+            if nsp is not None:
+                no_speech_probs.append(float(nsp))
 
-    def transcribe(
+        raw_text = " ".join(parts).strip()
+        avg_lp = sum(logprobs) / len(logprobs) if logprobs else 0.0
+        avg_nsp = sum(no_speech_probs) / len(no_speech_probs) if no_speech_probs else 0.0
+        return raw_text, avg_lp, avg_nsp
+
+    def transcribe_with_metadata(
         self,
         audio: np.ndarray | str | Path,
         language: str | None = None,
         initial_prompt: str | None = None,
         vad_filter: bool | None = None,
-    ) -> str:
-        """Transcribe a float32 mono 16kHz numpy array or WAV file path into text."""
+        workspace_dir: Path | None = None,
+        open_window_stems: Sequence[str] = (),
+    ) -> TranscriptionResult:
+        """Transcribe audio and return structured metadata with hallucination filtering."""
+        started = time.perf_counter()
         if not self.is_loaded:
             self.load()
 
         audio_input: np.ndarray | str
+        audio_rms = 0.05
+        duration_sec = 0.0
+
         if isinstance(audio, (Path, str)) and str(audio).lower().endswith(".wav"):
-            audio_input = read_wav_to_float32(Path(audio), target_rate=self.config.stt.sample_rate)
-            if audio_input.size == 0:
-                return ""
+            arr = read_wav_to_float32(Path(audio), target_rate=self.config.stt.sample_rate)
+            if arr.size == 0:
+                return TranscriptionResult(
+                    text="", elapsed_ms=(time.perf_counter() - started) * 1000.0
+                )
+            audio_input = arr
+            audio_rms = float(np.sqrt(np.mean(np.square(arr))))
+            duration_sec = float(arr.size) / float(self.config.stt.sample_rate)
         elif isinstance(audio, Path):
             audio_input = str(audio)
         elif isinstance(audio, np.ndarray):
-            audio_input = np.asarray(audio, dtype=np.float32).reshape(-1)
-            if audio_input.size == 0:
-                return ""
+            arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+            if arr.size == 0:
+                return TranscriptionResult(
+                    text="", elapsed_ms=(time.perf_counter() - started) * 1000.0
+                )
+            audio_input = arr
+            audio_rms = float(np.sqrt(np.mean(np.square(arr))))
+            duration_sec = float(arr.size) / float(self.config.stt.sample_rate)
         else:
             audio_input = audio
 
         with self._lock:
             try:
-                return self._run_transcribe(
+                raw_text, avg_lp, avg_nsp = self._run_transcribe_raw(
                     audio_input,
                     language=language,
                     initial_prompt=initial_prompt,
                     vad_filter=vad_filter,
+                    workspace_dir=workspace_dir,
+                    open_window_stems=open_window_stems,
                 )
             except Exception as exc:
                 if self.active_device == "cuda":
@@ -239,13 +440,58 @@ class WhisperSTTEngine:
                     self._model = self._build_model("cpu", self.config.stt.compute_type_cpu)
                     self.active_device = "cpu"
                     self.active_compute_type = self.config.stt.compute_type_cpu
-                    return self._run_transcribe(
+                    raw_text, avg_lp, avg_nsp = self._run_transcribe_raw(
                         audio_input,
                         language=language,
                         initial_prompt=initial_prompt,
                         vad_filter=vad_filter,
+                        workspace_dir=workspace_dir,
+                        open_window_stems=open_window_stems,
                     )
-                raise
+                else:
+                    raise
+
+        filtered_text, filtered_reason = filter_whisper_hallucination(
+            raw_text,
+            avg_logprob=avg_lp,
+            no_speech_prob=avg_nsp,
+            audio_rms=audio_rms,
+        )
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        if filtered_reason and raw_text:
+            logger.info(
+                "Filtered Whisper hallucination (%s): %r (logprob=%.2f, nsp=%.2f, rms=%.4f)",
+                filtered_reason,
+                raw_text[:80],
+                avg_lp,
+                avg_nsp,
+                audio_rms,
+            )
+        result = TranscriptionResult(
+            text=filtered_text,
+            avg_logprob=avg_lp,
+            no_speech_prob=avg_nsp,
+            duration_sec=duration_sec,
+            elapsed_ms=elapsed_ms,
+            filtered_reason=filtered_reason,
+        )
+        self.last_result = result
+        return result
+
+    def transcribe(
+        self,
+        audio: np.ndarray | str | Path,
+        language: str | None = None,
+        initial_prompt: str | None = None,
+        vad_filter: bool | None = None,
+    ) -> str:
+        """Transcribe a float32 mono 16kHz numpy array or WAV file path into text."""
+        return self.transcribe_with_metadata(
+            audio,
+            language=language,
+            initial_prompt=initial_prompt,
+            vad_filter=vad_filter,
+        ).text
 
 
 def read_wav_to_float32(path: Path, target_rate: int = 16000) -> np.ndarray:
@@ -310,7 +556,11 @@ def list_audio_input_devices(
             if default_in is None:
                 try:
                     dev_pair = sd.default.device
-                    if isinstance(dev_pair, (list, tuple)) and len(dev_pair) >= 1 and dev_pair[0] is not None:
+                    if (
+                        isinstance(dev_pair, (list, tuple))
+                        and len(dev_pair) >= 1
+                        and dev_pair[0] is not None
+                    ):
                         default_in = int(dev_pair[0])
                     elif isinstance(dev_pair, int):
                         default_in = int(dev_pair)
@@ -338,7 +588,8 @@ def list_audio_input_devices(
                     "name": name,
                     "channels": max_in,
                     "default_samplerate": int(float(dev.get("default_samplerate", 16000) or 16000)),
-                    "is_default": default_in is not None and int(dev.get("index", idx)) == default_in,
+                    "is_default": default_in is not None
+                    and int(dev.get("index", idx)) == default_in,
                 }
             )
     except Exception as exc:
@@ -356,11 +607,13 @@ class AudioRecorder:
         max_duration_sec: float = 60.0,
         on_level: Callable[[float], None] | None = None,
         input_device: int | str | None = None,
+        on_device_fallback: Callable[[int | str, str], None] | None = None,
     ) -> None:
         self.sample_rate = sample_rate
         self.max_duration_sec = max(1.0, float(max_duration_sec))
         self._max_samples = max(1, int(self.sample_rate * self.max_duration_sec))
         self._on_level = on_level
+        self._on_device_fallback = on_device_fallback
         self._input_device: int | str | None = input_device
         self._lock = threading.Lock()
         self._chunks: list[np.ndarray] = []
@@ -412,6 +665,14 @@ class AudioRecorder:
                     chosen,
                     exc,
                 )
+                with self._lock:
+                    if self._input_device == chosen:
+                        self._input_device = None
+                if self._on_device_fallback is not None:
+                    try:
+                        self._on_device_fallback(chosen, str(exc))
+                    except Exception:
+                        pass
 
         stream = sd_module.InputStream(**kwargs)
         stream.start()

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    One-click launcher for agy-voice-pilot v0.4.0 (Desktop Voice Chatbot App & HUD).
+    One-click launcher for agy-voice-pilot v1.0.0 (Desktop Voice Chatbot App & HUD).
 
 .DESCRIPTION
     Resolves the repository root dynamically, enforces UTF-8 I/O, optionally applies

@@ -41,7 +41,9 @@ class _FakeHealthResp:
 
 
 class _BlockingSSEResponse:
-    def __init__(self, first_chunk: bytes, release_event: threading.Event, started_event: threading.Event) -> None:
+    def __init__(
+        self, first_chunk: bytes, release_event: threading.Event, started_event: threading.Event
+    ) -> None:
         self._first = first_chunk
         self._release = release_event
         self._started = started_event
@@ -131,7 +133,9 @@ def test_runtime_instance_write_reopen_and_cleanup(tmp_path: Path) -> None:
         tmp_path,
         app_window_mode=True,
         opener_fn=_ok_opener,
-        launch_fn=lambda target_url, mode: (launched.append((target_url, mode)), "app:msedge.exe")[1],
+        launch_fn=lambda target_url, mode: (launched.append((target_url, mode)), "app:msedge.exe")[
+            1
+        ],
     )
     assert reopened is True
     assert health_urls == ["http://127.0.0.1:8765/api/health"]
@@ -235,15 +239,30 @@ def test_audio_recorder_disconnected_device_fallback_and_device_api(
 
     # list_audio_input_devices filters input channels and returns [] cleanly on error
     fake_raw = [
-        {"index": 0, "name": "Speakers (Output Only)", "max_input_channels": 0, "default_samplerate": 48000},
-        {"index": 1, "name": "USB Condenser Mic", "max_input_channels": 2, "default_samplerate": 48000},
+        {
+            "index": 0,
+            "name": "Speakers (Output Only)",
+            "max_input_channels": 0,
+            "default_samplerate": 48000,
+        },
+        {
+            "index": 1,
+            "name": "USB Condenser Mic",
+            "max_input_channels": 2,
+            "default_samplerate": 48000,
+        },
         {"index": 2, "name": "Headset Mic", "max_input_channels": 1, "default_samplerate": 16000},
     ]
     parsed = list_audio_input_devices(query_devices_fn=lambda: fake_raw, default_input_index=1)
     assert [d["index"] for d in parsed] == [1, 2]
     assert parsed[0]["is_default"] is True
     assert parsed[1]["is_default"] is False
-    assert list_audio_input_devices(query_devices_fn=lambda: (_ for _ in ()).throw(RuntimeError("no audio"))) == []
+    assert (
+        list_audio_input_devices(
+            query_devices_fn=lambda: (_ for _ in ()).throw(RuntimeError("no audio"))
+        )
+        == []
+    )
 
     # REST GET /api/audio-devices & PATCH /api/config hot-apply stt.input_device
     client, controller, store, local_cfg, token = _build_stack(
@@ -311,7 +330,11 @@ def test_soft_cancel_generation_skips_estop_and_bridge_rules_api(
             r_send = client.post(
                 f"/api/sessions/{sess['id']}/messages",
                 headers=headers,
-                json={"content": "Write a long answer", "engine": "lm_studio", "model": "qwen/qwen3-14b"},
+                json={
+                    "content": "Write a long answer",
+                    "engine": "lm_studio",
+                    "model": "qwen/qwen3-14b",
+                },
             )
             assert r_send.status_code == 200
             assert started.wait(timeout=2.0)
