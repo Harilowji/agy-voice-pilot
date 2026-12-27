@@ -369,14 +369,32 @@ class VoicePilotApp:
                 self._set_hud_status("IDLE", f"{result.status}: {expanded[:44]}")
             return
 
-        # 3. v0.4.0 Desktop Commander (App/Game Launcher, Window Layout, Media, Deep-Links)
-        desktop_res = self.desktop_commander.try_execute(raw_transcript)
-        if desktop_res is not None and desktop_res.handled:
+        # 3. v0.4.0 2-Tier Desktop Automation Router (Fast Path -> Autonomous GUI Handoff -> Chat)
+        route_res = self.desktop_commander.route(
+            raw_transcript,
+            game_blocklist=self.config.dispatcher.game_blocklist,
+        )
+        if route_res.route == "fast_path" and route_res.fast_result is not None:
+            desktop_res = route_res.fast_result
             self._set_hud_status("IDLE", f"Desktop: {desktop_res.summary[:56]}")
             if self._web_controller is not None:
                 self._web_controller.on_desktop_command_executed(raw_transcript, desktop_res)
             elif self.config.tts.enabled and desktop_res.summary:
                 self.tts.speak(desktop_res.summary)
+            return
+
+        if route_res.route == "gui_handoff":
+            if self._web_controller is not None:
+                self._web_controller.handle_gui_handoff(
+                    raw_transcript=raw_transcript,
+                    handoff_prompt=route_res.handoff_prompt,
+                    desktop_context=route_res.desktop_context,
+                    source="voice_gui",
+                )
+                return
+            result = self.dispatcher.dispatch(route_res.handoff_prompt)
+            if result.status in {"PASTED", "SENT"}:
+                self._set_hud_status("IDLE", f"GUI Handoff ({result.status})")
             return
 
         # 4. Optional local LLM post-processing -> Web Chatbot or SafeDispatcher

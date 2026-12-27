@@ -20,6 +20,9 @@
     dispatchMode: "SAFE_PASTE",
     voiceGuard: false,
     autoReadTts: true,
+    mcpEnabled: null,
+    mcpBusy: false,
+    pendingMcpRetry: null,
     ttsSpeaking: false,
     speakingMessageId: null,
     status: "IDLE",
@@ -61,6 +64,8 @@
     voiceGuardLabel: $("voiceGuardLabel"),
     autoReadBtn: $("autoReadBtn"),
     autoReadLabel: $("autoReadLabel"),
+    mcpToggleBtn: $("mcpToggleBtn"),
+    mcpToggleLabel: $("mcpToggleLabel"),
     openDrawerBtn: $("openDrawerBtn"),
     quitServerBtn: $("quitServerBtn"),
     drawerQuitBtn: $("drawerQuitBtn"),
@@ -323,6 +328,22 @@
     el.voiceGuardBtn.classList.toggle("active", state.voiceGuard);
 
     el.autoReadBtn.classList.toggle("active", state.autoReadTts);
+
+    if (el.mcpToggleBtn && el.mcpToggleLabel) {
+      el.mcpToggleBtn.disabled = state.mcpBusy;
+      if (state.mcpEnabled === true) {
+        el.mcpToggleLabel.textContent = "MCP: ON";
+        el.mcpToggleBtn.classList.add("active");
+        el.mcpToggleBtn.classList.remove("warn");
+      } else if (state.mcpEnabled === false) {
+        el.mcpToggleLabel.textContent = "MCP: OFF";
+        el.mcpToggleBtn.classList.remove("active");
+        el.mcpToggleBtn.classList.add("warn");
+      } else {
+        el.mcpToggleLabel.textContent = "MCP: ...";
+        el.mcpToggleBtn.classList.remove("active", "warn");
+      }
+    }
   }
 
   function updateSendButtonUI() {
@@ -521,7 +542,7 @@
     if (!state.messages.length && !state.streaming) {
       el.chatStream.innerHTML = `
         <div class="chat-empty">
-          <h2>agy-voice-pilot v0.3.0</h2>
+          <h2>agy-voice-pilot v0.4.0</h2>
           <p>Speak with local faster-whisper, stream from LM Studio, or bridge safely to Antigravity with OS-level 3-Layer Emergency Stop.</p>
           <div class="empty-shortcuts">
             <div><kbd>F9</kbd> Hold &amp; release to speak</div>
@@ -552,6 +573,32 @@
       );
       streamCard.id = "activeStreamCard";
       el.chatStream.appendChild(streamCard);
+    }
+    if (state.pendingMcpRetry && state.pendingMcpRetry.sessionId === state.activeSessionId) {
+      const retryCard = document.createElement("div");
+      retryCard.className = "mcp-retry-card";
+      const txt = document.createElement("span");
+      txt.className = "mcp-retry-text";
+      txt.textContent = "windows-mcp is OFF — enable GUI automation to run this desktop task.";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-primary btn-xs";
+      btn.textContent = "Enable MCP & Retry";
+      btn.addEventListener("click", () => {
+        const pending = state.pendingMcpRetry;
+        if (!pending) return;
+        state.pendingMcpRetry = null;
+        renderMessages();
+        wsSend({
+          action: "enable_mcp_and_retry",
+          session_id: pending.sessionId,
+          content: pending.originalText,
+          handoff_prompt: pending.handoffPrompt,
+        });
+        showToast("Enabling windows-mcp & retrying GUI task...");
+      });
+      retryCard.append(txt, btn);
+      el.chatStream.appendChild(retryCard);
     }
     el.chatStream.scrollTop = el.chatStream.scrollHeight;
   }
@@ -654,6 +701,42 @@
       if (data.active_model) state.activeModel = data.active_model;
       renderModels();
     } catch (_) {}
+  }
+
+  async function refreshMcpStatus() {
+    try {
+      const data = await apiFetch("/api/mcp/status");
+      if (data.status === "ENABLED" || data.status === "DISABLED") {
+        state.mcpEnabled = Boolean(data.enabled);
+      } else {
+        state.mcpEnabled = null;
+      }
+      applyControlsUI();
+    } catch (_) {}
+  }
+
+  async function toggleMcpServer() {
+    if (state.mcpBusy) return;
+    state.mcpBusy = true;
+    applyControlsUI();
+    try {
+      const desired = state.mcpEnabled === null ? true : !state.mcpEnabled;
+      const data = await apiFetch("/api/mcp/toggle", {
+        method: "POST",
+        body: JSON.stringify({ enable: desired }),
+      });
+      state.mcpEnabled = Boolean(data.enabled);
+      if (state.mcpEnabled && state.pendingMcpRetry) {
+        state.pendingMcpRetry = null;
+        renderMessages();
+      }
+      showToast(`windows-mcp ${data.status || (state.mcpEnabled ? "ENABLED" : "DISABLED")}`);
+    } catch (err) {
+      showToast(`MCP toggle failed: ${err.message}`);
+    } finally {
+      state.mcpBusy = false;
+      applyControlsUI();
+    }
   }
 
   async function sendMessage() {
@@ -923,6 +1006,7 @@
           state.dispatchMode = msg.mode || "SAFE_PASTE";
           state.voiceGuard = Boolean(msg.voice_guard);
           state.autoReadTts = Boolean(msg.auto_read_tts);
+          if (typeof msg.mcp_enabled === "boolean") state.mcpEnabled = msg.mcp_enabled;
           state.ttsSpeaking = Boolean(msg.tts_speaking);
           state.engine = msg.engine || state.engine;
           state.antigravityMode = msg.antigravity_mode || state.antigravityMode;
@@ -982,6 +1066,29 @@
         case "auto_read_tts":
           state.autoReadTts = Boolean(msg.enabled);
           applyControlsUI();
+          break;
+
+        case "mcp_state":
+          state.mcpEnabled = Boolean(msg.enabled);
+          if (state.mcpEnabled && state.pendingMcpRetry) {
+            state.pendingMcpRetry = null;
+            renderMessages();
+          }
+          applyControlsUI();
+          break;
+
+        case "mcp_required":
+          state.mcpEnabled = false;
+          applyControlsUI();
+          if (msg.session_id === state.activeSessionId) {
+            state.pendingMcpRetry = {
+              sessionId: msg.session_id,
+              originalText: msg.original_text || "",
+              handoffPrompt: msg.handoff_prompt || "",
+            };
+            renderMessages();
+            showToast("windows-mcp is OFF — click Enable MCP & Retry");
+          }
           break;
 
         case "emergency_stop":
@@ -1116,6 +1223,9 @@
   el.dispatchModeBtn.addEventListener("click", () => wsSend({ action: "toggle_mode" }));
   el.voiceGuardBtn.addEventListener("click", () => wsSend({ action: "toggle_voice_guard" }));
   el.autoReadBtn.addEventListener("click", () => wsSend({ action: "toggle_auto_read" }));
+  if (el.mcpToggleBtn) {
+    el.mcpToggleBtn.addEventListener("click", toggleMcpServer);
+  }
   el.estopBtn.addEventListener("click", () => wsSend({ action: "emergency_stop" }));
   el.stopTtsBtn.addEventListener("click", () => wsSend({ action: "stop_tts" }));
   el.cancelCountdownBtn.addEventListener("click", () => wsSend({ action: "cancel_countdown" }));
@@ -1230,6 +1340,7 @@
         await selectSession(state.sessions[0].id);
       }
       refreshModels();
+      refreshMcpStatus();
       connectWS();
     } catch (err) {
       applyStatus("BLOCKED", `Init error: ${err.message}`);

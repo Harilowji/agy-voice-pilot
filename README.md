@@ -11,6 +11,16 @@
 
 ---
 
+## What's New in v0.4.0 — Zero-Config Desktop Router & Silent Launcher
+
+- **Zero-Config 2-Tier Desktop Automation Router:**
+  - **Tier 1 — Fast Path (`<50ms`, 0 cloud tokens):** Auto-discovers Windows Start Menu `.lnk` shortcuts (`ProgramData` + `%APPDATA%`), Desktop `.lnk` shortcuts, and common `PATH` apps into an in-memory fuzzy index at startup (user `apps`/`links` in `config.local.json` stay optional overrides). Handles instant app/game launches (process launch only — anti-cheat safe), window focus/maximize/minimize/snap left-right, dual-monitor moves, media/volume controls, and `discord://` / URL deep-links.
+  - **Tier 2 — Autonomous `Antigravity + windows-mcp` GUI Handoff:** Classifies multi-step in-app GUI tasks (heuristics + optional `0.8s` fail-open LM Studio classifier), attaches a **Live Desktop Context Snapshot** (foreground + visible windows via `EnumWindows`, excluding `agy-voice-pilot`), and hands off directly to Antigravity with strict `game_blocklist` safety directives while leaving coding prompts untouched.
+- **Top Bar `MCP: ON / OFF` Live Toggle & 1-Click Retry:** Arm or disarm `windows-mcp` in 1 click directly from the Desktop App header (`GET /api/mcp/status`, `POST /api/mcp/toggle` wrapping `scripts/toggle_mcp.ps1`), with an inline **"Enable MCP & Retry"** banner whenever a GUI task is requested while MCP is off.
+- **Silent Desktop Shortcut Installer (`scripts/create-desktop-shortcut.ps1`):** Creates an `AGY Voice Pilot.lnk` Desktop shortcut targeting `.venv\Scripts\pythonw.exe -m agy_voice_pilot.main --app` with a custom multi-size dark-purple app icon (`app_icon.ico`) for zero black console window flash (supports `-Remove`).
+
+---
+
 ## What's New in v0.3.0 — Windows Desktop Voice Chatbot App
 
 - **Native-Feeling Desktop App (`--app`, zero Electron bloat):** Local-only FastAPI + Uvicorn + WebSockets backend (`127.0.0.1:8765`, auto-picking a free port if busy) secured with a per-session random auth/CSRF token, opening in frameless Microsoft Edge/Chrome `--app` mode with 100% offline Dark-Glass UI (no external CDNs).
@@ -116,8 +126,13 @@ Environment variables (`AGY_VOICE_LANGUAGE`, `AGY_VOICE_WHISPER_MODEL_DIR`, `AGY
 ```
 Every `-Enable` or `-Disable` automatically creates a timestamped backup (`mcp_config.json.bak.<timestamp>`), preserves all other MCP servers, writes UTF-8 (no BOM), and validates JSON.
 
-### 5. Launch Voice Pilot (1-click)
+### 5. Launch Voice Pilot (1-click or Silent Desktop Shortcut)
 ```powershell
+# Optional: install silent Desktop shortcut (zero console window + custom icon)
+.\scripts\create-desktop-shortcut.ps1
+# Remove shortcut later:
+# .\scripts\create-desktop-shortcut.ps1 -Remove
+
 # Desktop Voice Chatbot App (default — opens frameless Edge/Chrome --app window)
 .\scripts\start-voice-pilot.ps1
 

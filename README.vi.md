@@ -6,6 +6,16 @@
 
 ---
 
+## Có gì mới trong v0.4.0 — Bộ định tuyến Desktop 2 tầng & Shortcut chạy ngầm
+
+- **Bộ định tuyến tự động hóa Desktop 2 tầng (Zero-Config):**
+  - **Tầng 1 — Fast Path (`<50ms`, 0 token cloud):** Tự động quét shortcut `.lnk` trong Windows Start Menu (`ProgramData` + `%APPDATA%`), Desktop và các ứng dụng `PATH` phổ biến vào chỉ mục tìm mờ trong RAM khi khởi động (mục `apps`/`links` trong `config.local.json` hoàn toàn tùy chọn ghi đè). Xử lý tức thì lệnh mở app/game (chỉ khởi chạy tiến trình — an toàn anti-cheat), chuyển cửa sổ, phóng to/thu nhỏ/chia trái-phải, đẩy sang màn phụ, điều khiển âm lượng/nhạc và mở deep-link (`discord://`, URL).
+  - **Tầng 2 — Bàn giao GUI tự động (`Antigravity + windows-mcp`):** Phân loại yêu cầu thao tác đa bước bên trong app (heuristic VI/EN + tùy chọn phân loại bằng LM Studio fail-open `0.8s`), đính kèm **Live Desktop Context Snapshot** (cửa sổ đang mở qua `EnumWindows`, loại trừ chính `agy-voice-pilot`) rồi đẩy thẳng cho Antigravity kèm chỉ thị tuân thủ `game_blocklist`, không làm ảnh hưởng prompt lập trình bình thường.
+- **Công tắc `MCP: ON / OFF` ngay trên Top Bar & nút "Enable MCP & Retry":** Bật/tắt `windows-mcp` 1 chạm ngay trên thanh trên cùng (`GET /api/mcp/status`, `POST /api/mcp/toggle` gọi `scripts/toggle_mcp.ps1`), kèm cảnh báo và nút **"Enable MCP & Retry"** ngay trong khung chat nếu gọi tác vụ GUI khi MCP đang tắt.
+- **Trình tạo Desktop Shortcut chạy ngầm (`scripts/create-desktop-shortcut.ps1`):** Tạo shortcut `AGY Voice Pilot.lnk` ngoài Desktop trỏ thẳng tới `.venv\Scripts\pythonw.exe -m agy_voice_pilot.main --app` kèm icon tím-tối đa kích thước (`app_icon.ico`) — mở app sạch gọn hoàn toàn không chớp cửa sổ dòng lệnh đen (hỗ trợ `-Remove`).
+
+---
+
 ## Có gì mới trong v0.3.0 — Ứng dụng Chatbot Giọng nói Desktop
 
 - **Desktop App gọn nhẹ (`--app`, không cần Node/Electron):** Backend FastAPI + Uvicorn + WebSockets chỉ bind `127.0.0.1:8765` (tự chọn cổng trống nếu bận), bảo vệ bằng token phiên ngẫu nhiên chống CSRF/truy cập chéo, tự mở cửa sổ frameless bằng Microsoft Edge/Chrome `--app` với giao diện Dark-Glass 100% offline.
@@ -76,8 +86,13 @@ Mặc định `config.example.json` dùng đường dẫn tương đối (`./.ru
 .\scripts\toggle_mcp.ps1 -Disable
 ```
 
-### 4. Khởi chạy 1 chạm
+### 4. Khởi chạy 1 chạm hoặc tạo Shortcut ngoài Desktop (không chớp cửa sổ đen)
 ```powershell
+# Tùy chọn: tạo shortcut "AGY Voice Pilot" ngoài Desktop (chạy ngầm qua pythonw.exe)
+.\scripts\create-desktop-shortcut.ps1
+# Gỡ shortcut nếu không cần:
+# .\scripts\create-desktop-shortcut.ps1 -Remove
+
 # Mở ứng dụng Desktop Voice Chatbot (mặc định --app)
 .\scripts\start-voice-pilot.ps1
 

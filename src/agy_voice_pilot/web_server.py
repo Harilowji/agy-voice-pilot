@@ -293,6 +293,56 @@ class ConfigPatchRequest(BaseModel):
     patch: dict[str, Any]
 
 
+class McpToggleRequest(BaseModel):
+    enable: bool | None = None
+
+
+def _run_toggle_mcp_script(args: list[str]) -> tuple[int, str, str]:
+    """Execute scripts/toggle_mcp.ps1 safely without shell injection."""
+    if sys.platform != "win32":
+        return 1, "", "toggle_mcp.ps1 requires Windows PowerShell"
+    ps_exe = shutil.which("powershell.exe") or shutil.which("powershell") or "powershell"
+    cmd = [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", *args]
+    completed = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20.0,
+        check=False,
+    )
+    return completed.returncode, completed.stdout or "", completed.stderr or ""
+
+
+def _parse_mcp_script_output(returncode: int, stdout: str, stderr: str) -> dict[str, Any]:
+    """Parse stdout from scripts/toggle_mcp.ps1 into a clean JSON status dict."""
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    status = "UNKNOWN"
+    config_path = ""
+    backup_path = ""
+    for line in lines:
+        upper = line.upper()
+        if upper in {"ENABLED", "DISABLED"}:
+            status = upper
+        elif upper.startswith("STATUS:"):
+            status = line.split(":", 1)[1].strip().upper()
+        elif upper.startswith("CONFIG:"):
+            config_path = line.split(":", 1)[1].strip()
+        elif upper.startswith("BACKUP:"):
+            backup_path = line.split(":", 1)[1].strip()
+
+    enabled = status == "ENABLED"
+    err = stderr.strip() or (stdout.strip() if returncode != 0 and status == "UNKNOWN" else None)
+    return {
+        "enabled": enabled,
+        "status": status,
+        "config_path": config_path,
+        "backup_path": backup_path,
+        "error": err,
+    }
+
+
 class VoiceChatbotController:
     """Bridges VoicePilotApp, SQLite ChatStore, Dual Chat Engine, and FastAPI WebSockets."""
 
@@ -307,6 +357,7 @@ class VoiceChatbotController:
         focus_window_fn: Callable[[], Any] | None = None,
         on_shutdown_requested: Callable[[], None] | None = None,
         audio_devices_fn: Callable[[], list[dict[str, Any]]] | None = None,
+        mcp_runner_fn: Callable[[list[str]], tuple[int, str, str]] | None = None,
         shutdown_delay_sec: float = 0.15,
     ) -> None:
         self.pilot = pilot_app
@@ -319,7 +370,9 @@ class VoiceChatbotController:
         self._focus_window_fn = focus_window_fn
         self._on_shutdown_requested = on_shutdown_requested
         self._audio_devices_fn = audio_devices_fn or list_audio_input_devices
+        self._mcp_runner_fn = mcp_runner_fn
         self._shutdown_delay_sec = max(0.0, float(shutdown_delay_sec))
+        self.mcp_enabled: bool | None = None
 
         self.progressive_tts = ProgressiveTTSQueue(pilot_app.tts)
 
@@ -530,6 +583,144 @@ class VoiceChatbotController:
             return list(self._audio_devices_fn())
         except Exception:
             return []
+
+    def _toggle_mcp_script_path(self) -> Path:
+        return self.config.project_root / "scripts" / "toggle_mcp.ps1"
+
+    def get_mcp_status(self) -> dict[str, Any]:
+        """Inspect windows-mcp status via scripts/toggle_mcp.ps1 -Status."""
+        script_path = self._toggle_mcp_script_path()
+        if self._mcp_runner_fn is None and not script_path.is_file():
+            return {
+                "enabled": False,
+                "status": "UNKNOWN",
+                "config_path": "",
+                "backup_path": "",
+                "error": f"Script not found: {script_path}",
+            }
+        runner = self._mcp_runner_fn or _run_toggle_mcp_script
+        try:
+            rc, out, err = runner([str(script_path), "-Status"])
+            result = _parse_mcp_script_output(rc, out, err)
+        except Exception as exc:
+            result = {
+                "enabled": False,
+                "status": "UNKNOWN",
+                "config_path": "",
+                "backup_path": "",
+                "error": str(exc),
+            }
+        with self._lock:
+            self.mcp_enabled = bool(result["enabled"]) if result["status"] in {"ENABLED", "DISABLED"} else None
+        return result
+
+    def toggle_mcp(self, enable: bool | None = None) -> dict[str, Any]:
+        """Enable or disable windows-mcp safely via scripts/toggle_mcp.ps1 and broadcast state."""
+        script_path = self._toggle_mcp_script_path()
+        if self._mcp_runner_fn is None and not script_path.is_file():
+            raise FileNotFoundError(f"Script not found: {script_path}")
+
+        target_enable = (not self.get_mcp_status()["enabled"]) if enable is None else bool(enable)
+        args = [str(script_path), "-Enable" if target_enable else "-Disable"]
+        if target_enable and self.config.paths.uv_cache_dir is not None:
+            args.extend(["-UvCacheDir", str(self.config.paths.uv_cache_dir)])
+
+        runner = self._mcp_runner_fn or _run_toggle_mcp_script
+        rc, out, err = runner(args)
+        result = _parse_mcp_script_output(rc, out, err)
+        if rc != 0 and result["status"] == "UNKNOWN":
+            raise RuntimeError(result["error"] or f"toggle_mcp.ps1 exited with code {rc}")
+
+        with self._lock:
+            self.mcp_enabled = bool(result["enabled"])
+        self.broadcast(
+            {
+                "type": "mcp_state",
+                "enabled": bool(result["enabled"]),
+                "status": result["status"],
+                "config_path": result["config_path"],
+            }
+        )
+        return result
+
+    def handle_gui_handoff(
+        self,
+        raw_transcript: str,
+        handoff_prompt: str,
+        desktop_context: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        source: str = "voice_gui",
+        skip_user_msg: bool = False,
+    ) -> dict[str, Any]:
+        """Route an autonomous GUI task to Antigravity + windows-mcp, or warn if MCP is OFF."""
+        sid = session_id or self.get_or_create_active_session_id()
+        if not skip_user_msg:
+            user_msg = self.store.add_message(
+                session_id=sid,
+                role="user",
+                content=raw_transcript,
+                source=source,
+            )
+            self.broadcast({"type": "chat_message", "session_id": sid, "message": user_msg})
+            self.broadcast({"type": "session_updated", "session": self.store.get_session(sid)})
+
+        mcp_state = self.get_mcp_status()
+        if mcp_state["status"] == "DISABLED":
+            warn_msg = self.store.add_message(
+                session_id=sid,
+                role="system",
+                content="windows-mcp is currently OFF. Enable MCP to run autonomous GUI automation.",
+                source="mcp_warning",
+            )
+            self.broadcast({"type": "chat_message", "session_id": sid, "message": warn_msg})
+            self.broadcast(
+                {
+                    "type": "mcp_required",
+                    "session_id": sid,
+                    "message": warn_msg,
+                    "original_text": raw_transcript,
+                    "handoff_prompt": handoff_prompt,
+                }
+            )
+            self.on_pilot_status("BLOCKED", "windows-mcp is OFF — click Enable MCP & Retry")
+            return {"dispatched": False, "mcp_required": True, "session_id": sid}
+
+        return self._dispatch_gui_handoff_to_antigravity(
+            session_id=sid,
+            handoff_prompt=handoff_prompt,
+            desktop_context=desktop_context,
+        )
+
+    def _dispatch_gui_handoff_to_antigravity(
+        self,
+        session_id: str,
+        handoff_prompt: str,
+        desktop_context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        win_count = len((desktop_context or {}).get("visible_windows") or [])
+        notice = self.store.add_message(
+            session_id=session_id,
+            role="system",
+            content=f"Autonomous GUI Handoff (windows-mcp · {win_count} visible window(s) attached)",
+            source="gui_handoff",
+        )
+        self.broadcast({"type": "chat_message", "session_id": session_id, "message": notice})
+
+        if self._should_use_antigravity_cli():
+            threading.Thread(
+                target=self._run_antigravity_cli_stream,
+                args=(session_id, handoff_prompt),
+                name="agy-gui-cli-stream",
+                daemon=True,
+            ).start()
+        else:
+            threading.Thread(
+                target=self._run_antigravity_bridge,
+                args=(session_id, handoff_prompt),
+                name="agy-gui-bridge",
+                daemon=True,
+            ).start()
+        return {"dispatched": True, "mcp_required": False, "session_id": session_id}
 
     def shutdown(self) -> None:
         with self._lock:
@@ -840,6 +1031,7 @@ class VoiceChatbotController:
                 "models": list(self.available_models),
                 "active_session_id": self.get_or_create_active_session_id(),
                 "post_process_enabled": bool(self.config.post_process.enabled),
+                "mcp_enabled": self.mcp_enabled,
                 "hotkeys": {
                     "push_to_talk": self.config.hotkeys.push_to_talk,
                     "emergency_stop": self.config.hotkeys.emergency_stop,
@@ -1069,15 +1261,38 @@ class VoiceChatbotController:
         self.broadcast({"type": "chat_message", "session_id": session_id, "message": user_msg})
         self.broadcast({"type": "session_updated", "session": self.store.get_session(session_id)})
 
-        # Support slash-prefixed Desktop Commander commands from text chat composer (e.g. "/mở chrome")
-        if content.lstrip().startswith("/") and hasattr(self.pilot, "desktop_commander"):
-            threading.Thread(
-                target=self._run_slash_desktop_command,
-                args=(session_id, content, chosen_engine, model or self.active_model),
-                name="agy-desktop-cmd",
-                daemon=True,
-            ).start()
-            return user_msg
+        # Support slash-prefixed Desktop Commander commands or autonomous GUI handoff requests
+        if hasattr(self.pilot, "desktop_commander"):
+            if content.lstrip().startswith("/"):
+                threading.Thread(
+                    target=self._run_slash_desktop_command,
+                    args=(session_id, content, chosen_engine, model or self.active_model),
+                    name="agy-desktop-cmd",
+                    daemon=True,
+                ).start()
+                return user_msg
+
+            if chosen_engine == "antigravity" and self.pilot.desktop_commander.config.enabled:
+                if self.pilot.desktop_commander.is_gui_automation_request(content):
+                    route_res = self.pilot.desktop_commander.route(
+                        content,
+                        game_blocklist=self.config.dispatcher.game_blocklist,
+                    )
+                    if route_res.route == "gui_handoff":
+                        threading.Thread(
+                            target=self.handle_gui_handoff,
+                            kwargs={
+                                "raw_transcript": content,
+                                "handoff_prompt": route_res.handoff_prompt,
+                                "desktop_context": route_res.desktop_context,
+                                "session_id": session_id,
+                                "source": source,
+                                "skip_user_msg": True,
+                            },
+                            name="agy-gui-handoff",
+                            daemon=True,
+                        ).start()
+                        return user_msg
 
         if chosen_engine == "antigravity":
             if self._should_use_antigravity_cli():
@@ -1112,9 +1327,13 @@ class VoiceChatbotController:
         model: str,
     ) -> None:
         started = time.perf_counter()
-        res = self.pilot.desktop_commander.try_execute(content)
+        route_res = self.pilot.desktop_commander.route(
+            content,
+            game_blocklist=self.config.dispatcher.game_blocklist,
+        )
         elapsed_ms = (time.perf_counter() - started) * 1000.0
-        if res is not None and res.handled:
+        if route_res.route == "fast_path" and route_res.fast_result is not None:
+            res = route_res.fast_result
             self.on_pilot_status("IDLE", f"Desktop: {res.summary[:56]}")
             sys_msg = self.store.add_message(
                 session_id=session_id,
@@ -1128,6 +1347,16 @@ class VoiceChatbotController:
             if self.auto_read_tts and res.summary:
                 self.speaking_message_id = sys_msg["id"]
                 self.pilot.tts.speak(res.summary)
+            return
+
+        if route_res.route == "gui_handoff":
+            self.handle_gui_handoff(
+                raw_transcript=content,
+                handoff_prompt=route_res.handoff_prompt,
+                desktop_context=route_res.desktop_context,
+                session_id=session_id,
+                skip_user_msg=True,
+            )
             return
 
         # Fall through cleanly to selected chat engine for non-desktop slash commands (e.g. /plan)
@@ -1388,6 +1617,32 @@ class VoiceChatbotController:
         elif action == "toggle_voice_guard":
             enabled = self.pilot.toggle_voice_guard()
             self.on_pilot_voice_guard_change(enabled)
+        elif action == "toggle_mcp":
+            desired = cmd.get("enable")
+            threading.Thread(
+                target=lambda: self.toggle_mcp(None if desired is None else bool(desired)),
+                name="agy-mcp-toggle",
+                daemon=True,
+            ).start()
+        elif action == "enable_mcp_and_retry":
+            sid = str(cmd.get("session_id") or self.get_or_create_active_session_id())
+            handoff_prompt = str(cmd.get("handoff_prompt") or "").strip()
+            original = str(cmd.get("content") or "").strip()
+
+            def _enable_and_retry() -> None:
+                try:
+                    res = self.toggle_mcp(enable=True)
+                    if res.get("enabled"):
+                        prompt_to_send = handoff_prompt or original
+                        if prompt_to_send:
+                            self._dispatch_gui_handoff_to_antigravity(
+                                session_id=sid,
+                                handoff_prompt=prompt_to_send,
+                            )
+                except Exception as exc:
+                    self.on_pilot_status("BLOCKED", f"Enable MCP failed: {exc}")
+
+            threading.Thread(target=_enable_and_retry, name="agy-mcp-retry", daemon=True).start()
         elif action == "toggle_auto_read":
             with self._lock:
                 self.auto_read_tts = not self.auto_read_tts
@@ -1585,6 +1840,18 @@ def create_app(controller: VoiceChatbotController) -> FastAPI:
             "devices": devices,
             "selected": controller.config.stt.input_device,
         }
+
+    @app.get("/api/mcp/status", dependencies=[Depends(require_auth)])
+    async def api_mcp_status() -> dict[str, Any]:
+        return await asyncio.to_thread(controller.get_mcp_status)
+
+    @app.post("/api/mcp/toggle", dependencies=[Depends(require_auth)])
+    async def api_mcp_toggle(body: McpToggleRequest | None = None) -> dict[str, Any]:
+        desired = body.enable if body is not None else None
+        try:
+            return await asyncio.to_thread(controller.toggle_mcp, desired)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.get("/api/logs", dependencies=[Depends(require_auth)])
     async def api_logs(tail: int = Query(default=200, ge=1, le=1000)) -> dict[str, Any]:

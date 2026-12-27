@@ -17,6 +17,7 @@ from agy_voice_pilot.config import DesktopCommanderConfig, PostProcessConfig, lo
 from agy_voice_pilot.desktop_commander import (
     DesktopCommander,
     MonitorRect,
+    capture_desktop_context,
     scan_start_menu_shortcuts,
     win32_apply_window_layout,
 )
@@ -356,6 +357,211 @@ def test_desktop_commander_config_patch_and_slash_command_via_web_api(
 
         msgs = client.get(f"/api/sessions/{sess['id']}/messages", headers=headers).json()["messages"]
         assert any(m["source"] == "desktop_commander" and "Opened mudae" in m["content"] for m in msgs)
+
+    controller.shutdown()
+    store.close()
+
+
+def test_zero_config_lnk_discovery_and_3way_routing_with_context_snapshot(tmp_path: Path) -> None:
+    start_menu = tmp_path / "StartMenu"
+    desktop_dir = tmp_path / "Desktop"
+    (start_menu / "Games").mkdir(parents=True)
+    desktop_dir.mkdir(parents=True)
+    (start_menu / "Games" / "VALORANT.lnk").write_bytes(b"lnk")
+    (desktop_dir / "Discord.lnk").write_bytes(b"lnk")
+    (desktop_dir / "Spotify.lnk").write_bytes(b"lnk")
+
+    launched: list[str] = []
+    visible_windows = [
+        WindowInfo(
+            pid=11,
+            process_name="msedge.exe",
+            title="agy-voice-pilot — Antigravity Voice Chatbot",
+            hwnd=11,
+        ),
+        WindowInfo(pid=22, process_name="Discord.exe", title="#general - Discord", hwnd=22),
+        WindowInfo(pid=33, process_name="chrome.exe", title="GitHub - Google Chrome", hwnd=33),
+    ]
+
+    # Zero manual apps/links config!
+    cfg = DesktopCommanderConfig(
+        enabled=True,
+        use_llm_intent_parser=False,
+        scan_start_menu=True,
+        apps={},
+        links={},
+    )
+    commander = DesktopCommander(
+        config=cfg,
+        start_menu_roots=[start_menu],
+        desktop_roots=[desktop_dir],
+        which_fn=lambda exe: r"C:\Windows\notepad.exe" if exe == "notepad" else None,
+        enum_windows_fn=lambda: visible_windows,
+        get_window_fn=lambda: visible_windows[1],
+        launch_fn=lambda spec: (launched.append(spec), (True, f"Opened {spec}"))[1],
+    )
+
+    # 1. Instant launch -> Fast Path (zero manual config)
+    r_fast = commander.route("mở valorant")
+    assert r_fast.route == "fast_path"
+    assert r_fast.fast_result is not None and r_fast.fast_result.handled
+    assert launched[-1].endswith("VALORANT.lnk")
+
+    r_desktop = commander.route("mở discord")
+    assert r_desktop.route == "fast_path"
+    assert launched[-1].endswith("Discord.lnk")
+
+    # 2. Multi-step GUI request -> Autonomous GUI Handoff with Live Desktop Context Snapshot
+    r_gui = commander.route("vào discord mở kênh general đọc tin nhắn mới nhất")
+    assert r_gui.route == "gui_handoff"
+    assert r_gui.desktop_context is not None
+    titles = [w["title"] for w in r_gui.desktop_context["visible_windows"]]
+    assert "#general - Discord" in titles
+    assert not any("agy-voice-pilot" in t.lower() for t in titles)
+    assert "windows-mcp" in r_gui.handoff_prompt
+    assert "#general - Discord" in r_gui.handoff_prompt
+    assert "vào discord mở kênh general đọc tin nhắn mới nhất" in r_gui.handoff_prompt
+
+    # Also verify "mở spotify bật nhạc" routes to GUI handoff rather than truncating into launch_app
+    r_spotify_gui = commander.route("mở spotify bật nhạc")
+    assert r_spotify_gui.route == "gui_handoff"
+
+    # 3. Coding prompt -> Normal Antigravity chat untouched
+    r_chat = commander.route("refactor hàm dispatcher")
+    assert r_chat.route == "chat"
+
+    # Standalone capture_desktop_context excludes agy-voice-pilot
+    snap = capture_desktop_context(
+        enum_windows_fn=lambda: visible_windows,
+        get_window_fn=lambda: visible_windows[0],
+    )
+    assert snap["foreground"] is None
+    assert len(snap["visible_windows"]) == 2
+
+
+def test_mcp_status_toggle_auth_and_gui_handoff_mcp_warning(
+    repo_root: Path,
+    tmp_path: Path,
+) -> None:
+    local_cfg = tmp_path / "config.local.json"
+    local_cfg.write_text(
+        json.dumps(
+            {
+                "paths": {
+                    "whisper_model_dir": str(tmp_path / "models"),
+                    "temp_dir": str(tmp_path / "temp"),
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_config(
+        project_root=repo_root,
+        example_path=repo_root / "config.example.json",
+        local_path=local_cfg,
+        env={},
+        create_dirs=True,
+    )
+    cfg.emergency_stop.beep_on_stop = False
+
+    pilot = VoicePilotApp(cfg, use_hud=False)
+    pilot.tts.speak = lambda text, voice=None, blocking=False: True  # type: ignore[method-assign]
+    pilot.tts.stop_immediately = lambda: None  # type: ignore[method-assign]
+    pilot.desktop_commander._enum_windows_fn = lambda: [
+        WindowInfo(pid=22, process_name="Discord.exe", title="#general - Discord", hwnd=22)
+    ]
+
+    mcp_state = {"enabled": False}
+    mcp_calls: list[list[str]] = []
+
+    def _fake_mcp_runner(args: list[str]) -> tuple[int, str, str]:
+        mcp_calls.append(list(args))
+        if "-Enable" in args:
+            mcp_state["enabled"] = True
+            return 0, "STATUS: ENABLED\nCONFIG: C:\\mock\\mcp_config.json\nBACKUP: C:\\mock\\bak\n", ""
+        if "-Disable" in args:
+            mcp_state["enabled"] = False
+            return 0, "STATUS: DISABLED\nREMOVED: True\nCONFIG: C:\\mock\\mcp_config.json\n", ""
+        status_str = "ENABLED" if mcp_state["enabled"] else "DISABLED"
+        return 0, f"{status_str}\nCONFIG: C:\\mock\\mcp_config.json\n", ""
+
+    dispatched_prompts: list[str] = []
+    pilot.dispatcher.dispatch = lambda text: (  # type: ignore[method-assign]
+        dispatched_prompts.append(text),
+        type("Res", (), {"status": "PASTED", "reason": "OK"})(),
+    )[1]
+
+    store = ChatStore(cfg.paths.temp_dir / "chat_history.db")
+    token = "mcp-toggle-token-999"
+    controller = VoiceChatbotController(
+        pilot_app=pilot,
+        chat_store=store,
+        config_local_path=local_cfg,
+        auth_token=token,
+        mcp_runner_fn=_fake_mcp_runner,
+    )
+    client = TestClient(create_app(controller))
+    headers = {"X-Agy-Token": token}
+
+    with client:
+        # 1. Auth enforcement (401 without token)
+        assert client.get("/api/mcp/status").status_code == 401
+        assert client.post("/api/mcp/toggle").status_code == 401
+
+        # 2. Authenticated status & toggle flow
+        r_status = client.get("/api/mcp/status", headers=headers)
+        assert r_status.status_code == 200
+        assert r_status.json()["enabled"] is False
+        assert r_status.json()["status"] == "DISABLED"
+
+        # 3. GUI handoff while MCP is OFF emits structured mcp_required WS event
+        sess = client.post("/api/sessions", headers=headers, json={"title": "GUI Test"}).json()["session"]
+        with client.websocket_connect(f"/ws?token={token}") as ws:
+            assert ws.receive_json()["type"] == "state"
+
+            r_gui = client.post(
+                f"/api/sessions/{sess['id']}/messages",
+                headers=headers,
+                json={"content": "vào discord mở kênh general đọc tin nhắn mới nhất"},
+            )
+            assert r_gui.status_code == 200
+
+            mcp_req_event: dict[str, Any] | None = None
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                ev = ws.receive_json()
+                if ev.get("type") == "mcp_required":
+                    mcp_req_event = ev
+                    break
+            assert mcp_req_event is not None
+            assert "windows-mcp" in mcp_req_event["handoff_prompt"]
+            assert dispatched_prompts == []
+
+            # 4. 1-Click Enable MCP & Retry enables MCP and dispatches the handoff prompt
+            ws.send_json(
+                {
+                    "action": "enable_mcp_and_retry",
+                    "session_id": sess["id"],
+                    "content": mcp_req_event["original_text"],
+                    "handoff_prompt": mcp_req_event["handoff_prompt"],
+                }
+            )
+            deadline = time.monotonic() + 2.5
+            saw_mcp_on = False
+            while time.monotonic() < deadline and not saw_mcp_on:
+                ev = ws.receive_json()
+                if ev.get("type") == "mcp_state" and ev.get("enabled") is True:
+                    saw_mcp_on = True
+            assert saw_mcp_on is True
+            time.sleep(0.15)
+            assert len(dispatched_prompts) == 1
+            assert "windows-mcp" in dispatched_prompts[0]
+
+        # 5. Toggle OFF via REST endpoint
+        r_off = client.post("/api/mcp/toggle", headers=headers, json={"enable": False})
+        assert r_off.status_code == 200
+        assert r_off.json()["enabled"] is False
+        assert r_off.json()["status"] == "DISABLED"
 
     controller.shutdown()
     store.close()

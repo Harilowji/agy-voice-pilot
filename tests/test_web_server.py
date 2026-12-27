@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from agy_voice_pilot import __version__
 from agy_voice_pilot.chat_store import ChatStore
 from agy_voice_pilot.config import load_config
 from agy_voice_pilot.dispatcher import DispatchResult, WindowInfo
@@ -92,7 +93,7 @@ def test_health_static_ui_and_auth_enforcement(repo_root: Path, tmp_path: Path) 
         r_health = client.get("/api/health")
         assert r_health.status_code == 200
         assert r_health.json()["status"] == "ok"
-        assert r_health.json()["version"] == "0.3.0"
+        assert r_health.json()["version"] == __version__
 
         # Desktop UI assets served cleanly
         assert client.get("/").status_code == 200
@@ -115,7 +116,7 @@ def test_health_static_ui_and_auth_enforcement(repo_root: Path, tmp_path: Path) 
         # Valid token succeeds
         r_ok = client.get("/api/state", headers={"X-Agy-Token": token})
         assert r_ok.status_code == 200
-        assert r_ok.json()["version"] == "0.3.0"
+        assert r_ok.json()["version"] == __version__
 
         # Unauthorized WebSocket closed with 4401
         with pytest.raises(WebSocketDisconnect) as exc_info:

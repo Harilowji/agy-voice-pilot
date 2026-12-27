@@ -23,7 +23,12 @@ from typing import Any, Literal
 import psutil
 
 from .config import DesktopCommanderConfig, PostProcessConfig
-from .dispatcher import WindowInfo, focus_target_window, get_foreground_window_info
+from .dispatcher import (
+    WindowInfo,
+    _enum_visible_windows,
+    focus_target_window,
+    get_foreground_window_info,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +39,7 @@ DesktopActionType = Literal[
     "media_control",
     "close_window",
 ]
+RouteKind = Literal["fast_path", "gui_handoff", "chat"]
 
 ALLOWED_ACTIONS: frozenset[str] = frozenset(
     {"launch_app", "focus_window", "window_layout", "media_control", "close_window"}
@@ -336,6 +342,146 @@ _SKIP_LNK_WORDS: tuple[str, ...] = (
     "documentation",
 )
 
+_COMMON_PATH_APPS: dict[str, str] = {
+    "vscode": "code",
+    "vs code": "code",
+    "code": "code",
+    "chrome": "chrome",
+    "google chrome": "chrome",
+    "edge": "msedge",
+    "microsoft edge": "msedge",
+    "firefox": "firefox",
+    "terminal": "wt",
+    "windows terminal": "wt",
+    "powershell": "pwsh",
+    "notepad": "notepad",
+    "calculator": "calc",
+    "explorer": "explorer",
+    "spotify": "spotify",
+    "discord": "discord",
+    "steam": "steam",
+    "vlc": "vlc",
+}
+
+_GUI_DIRECT_NAV_PHRASES: tuple[str, ...] = (
+    "vào discord",
+    "vào chrome",
+    "vào edge",
+    "vào spotify",
+    "vào youtube",
+    "vào cài đặt",
+    "vào windows settings",
+    "vào settings",
+    "trên discord",
+    "trên chrome",
+    "trên spotify",
+    "trên trình duyệt",
+    "trên màn hình",
+    "trong discord",
+    "trong chrome",
+    "trong cài đặt",
+    "open windows settings",
+    "in windows settings",
+    "in discord",
+    "in chrome",
+    "in spotify",
+    "on screen",
+)
+
+_GUI_INTERACTION_VERBS: tuple[str, ...] = (
+    "vào ",
+    "mở kênh",
+    "mở tab",
+    "đọc tin",
+    "đọc thông báo",
+    "nhắn ",
+    "gửi tin",
+    "bấm ",
+    "nhấn ",
+    "click ",
+    "chọn ",
+    "gõ ",
+    "tìm kiếm",
+    "tìm bài",
+    "bật nhạc",
+    "phát nhạc",
+    "bật night light",
+    "tắt night light",
+    "bật bluetooth",
+    "tắt bluetooth",
+    "bật wifi",
+    "tắt wifi",
+    "đổi giao diện",
+    "chỉnh ",
+    "cuộn ",
+    "scroll ",
+    "open channel",
+    "read latest",
+    "read message",
+    "send message",
+    "turn on ",
+    "turn off ",
+    "toggle ",
+    "navigate ",
+    "search for ",
+    "play ",
+)
+
+_GUI_APP_OR_UI_NOUNS: tuple[str, ...] = (
+    "discord",
+    "chrome",
+    "edge",
+    "spotify",
+    "youtube",
+    "settings",
+    "cài đặt",
+    "windows",
+    "night light",
+    "bluetooth",
+    "wifi",
+    "wi-fi",
+    "kênh",
+    "channel",
+    "tin nhắn",
+    "message",
+    "nhạc",
+    "music",
+    "tab",
+    "trình duyệt",
+    "browser",
+    "màn hình",
+    "screen",
+    "cửa sổ",
+    "window",
+    "nút",
+    "button",
+    "menu",
+    "desktop",
+)
+
+_MULTISTEP_LAUNCH_MARKERS: tuple[str, ...] = (
+    " bật ",
+    " mở ",
+    " đọc ",
+    " gửi ",
+    " nhắn ",
+    " tìm ",
+    " bấm ",
+    " click ",
+    " chọn ",
+    " gõ ",
+    " vào ",
+    " phát ",
+    " play ",
+    " read ",
+    " send ",
+    " search ",
+    " open ",
+    " click ",
+    " turn on ",
+    " turn off ",
+)
+
 
 @dataclass(frozen=True)
 class MonitorRect:
@@ -367,6 +513,15 @@ class DesktopCommandResult:
     actions: list[DesktopAction] = field(default_factory=list)
     used_llm: bool = False
     cancelled: bool = False
+
+
+@dataclass(frozen=True)
+class DesktopRouteResult:
+    route: RouteKind
+    original_text: str
+    fast_result: DesktopCommandResult | None = None
+    handoff_prompt: str = ""
+    desktop_context: dict[str, Any] | None = None
 
 
 def normalize_command_text(text: str) -> str:
@@ -426,6 +581,150 @@ def scan_start_menu_shortcuts(roots: list[Path] | None = None) -> dict[str, Path
         except OSError:
             continue
     return shortcuts
+
+
+def scan_desktop_shortcuts(roots: list[Path] | None = None) -> dict[str, Path]:
+    """Scan Windows Desktop folders for .lnk shortcuts into a normalized fuzzy map."""
+    if roots is None:
+        roots = []
+        if sys.platform == "win32":
+            userprofile = os.environ.get("USERPROFILE", "")
+            public_dir = os.environ.get("PUBLIC", "")
+            if userprofile:
+                roots.append(Path(userprofile) / "Desktop")
+                roots.append(Path(userprofile) / "OneDrive" / "Desktop")
+            if public_dir:
+                roots.append(Path(public_dir) / "Desktop")
+
+    shortcuts: dict[str, Path] = {}
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            for lnk in root.glob("*.lnk"):
+                stem_lower = lnk.stem.lower()
+                if any(skip in stem_lower for skip in _SKIP_LNK_WORDS):
+                    continue
+                key = _normalize_alias_key(lnk.stem)
+                if key and key not in shortcuts:
+                    shortcuts[key] = lnk
+        except OSError:
+            continue
+    return shortcuts
+
+
+def discover_path_binaries(
+    which_fn: Callable[[str], str | None] | None = None,
+) -> dict[str, str]:
+    """Discover common desktop executables already available on PATH."""
+    resolver = which_fn or shutil.which
+    found: dict[str, str] = {}
+    for alias, exe in _COMMON_PATH_APPS.items():
+        hit = resolver(exe)
+        if hit:
+            found[_normalize_alias_key(alias)] = hit
+    return found
+
+
+def _is_voice_pilot_window(win: WindowInfo) -> bool:
+    if win.pid == os.getpid():
+        return True
+    title_lower = (win.title or "").lower()
+    if "antigravity voice chatbot" in title_lower:
+        return True
+    ui_stems = {"msedge", "chrome", "firefox", "brave", "opera", "chromium", "python", "pythonw"}
+    if win.process_stem in ui_stems and "agy-voice-pilot" in title_lower:
+        return True
+    return False
+
+
+def capture_desktop_context(
+    enum_windows_fn: Callable[[], list[WindowInfo]] | None = None,
+    get_window_fn: Callable[[], WindowInfo] | None = None,
+    max_windows: int = 18,
+) -> dict[str, Any]:
+    """Capture a lightweight Live Desktop Context Snapshot excluding agy-voice-pilot itself."""
+    enumerator = enum_windows_fn or _enum_visible_windows
+    fg_getter = get_window_fn or get_foreground_window_info
+
+    fg_dict: dict[str, Any] | None = None
+    try:
+        fg = fg_getter()
+        if fg and (fg.title or fg.process_name) and not _is_voice_pilot_window(fg):
+            fg_dict = {
+                "process_name": fg.process_name,
+                "process_stem": fg.process_stem,
+                "title": fg.title,
+                "pid": fg.pid,
+            }
+    except Exception:
+        fg_dict = None
+
+    visible: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    try:
+        for win in enumerator():
+            if _is_voice_pilot_window(win):
+                continue
+            title = (win.title or "").strip()
+            stem = win.process_stem
+            if not title and not stem:
+                continue
+            key = (stem, title)
+            if key in seen:
+                continue
+            seen.add(key)
+            visible.append(
+                {
+                    "process_name": win.process_name,
+                    "process_stem": stem,
+                    "title": title[:120],
+                }
+            )
+            if len(visible) >= max_windows:
+                break
+    except Exception:
+        pass
+
+    return {
+        "foreground": fg_dict,
+        "visible_windows": visible,
+    }
+
+
+def format_gui_handoff_prompt(
+    user_request: str,
+    context: dict[str, Any],
+    game_blocklist: list[str] | None = None,
+) -> str:
+    """Wrap an autonomous GUI request with live window snapshot and windows-mcp directives."""
+    fg = context.get("foreground")
+    fg_line = (
+        f"{fg.get('process_stem') or fg.get('process_name')} — {fg.get('title')}"
+        if isinstance(fg, dict)
+        else "None"
+    )
+    visible = context.get("visible_windows") or []
+    win_lines = [
+        f"- {w.get('process_stem') or w.get('process_name')}: {w.get('title')}"
+        for w in visible[:14]
+        if isinstance(w, dict)
+    ]
+    windows_block = "\n".join(win_lines) if win_lines else "- (no visible windows captured)"
+    blocked_sample = ", ".join((game_blocklist or ["VALORANT", "TslGame", "cs2", "RiotClientServices"])[:8])
+
+    return (
+        "[AUTONOMOUS GUI AUTOMATION — windows-mcp]\n"
+        f"Live Foreground Window: {fg_line}\n"
+        "Visible Desktop Windows:\n"
+        f"{windows_block}\n\n"
+        "Execution Directives:\n"
+        "1. Use `windows-mcp` tools to complete the user's Windows GUI task step by step.\n"
+        f"2. STRICT SAFETY: NEVER inject clicks or keystrokes into anti-cheat games ({blocked_sample}); launching a game shortcut/executable only is allowed.\n"
+        "3. Ask confirmation before deleting data, sending external messages/posts, or changing security settings. Stop immediately if cancelled.\n"
+        "4. Reply with a brief 1-2 sentence summary once finished.\n\n"
+        f"User Request: {user_request.strip()}"
+    )
 
 
 # ---- Win32 ctypes helpers (only executed on Windows) ----
@@ -730,6 +1029,9 @@ class DesktopCommander:
         config: DesktopCommanderConfig,
         post_process_config: PostProcessConfig | None = None,
         start_menu_roots: list[Path] | None = None,
+        desktop_roots: list[Path] | None = None,
+        which_fn: Callable[[str], str | None] | None = None,
+        enum_windows_fn: Callable[[], list[WindowInfo]] | None = None,
         launch_fn: Callable[[str], tuple[bool, str]] | None = None,
         focus_fn: Callable[[str], WindowInfo | None] | None = None,
         layout_fn: Callable[[str], tuple[bool, str]] | None = None,
@@ -742,6 +1044,9 @@ class DesktopCommander:
         self.config = config
         self.post_process_config = post_process_config or PostProcessConfig()
         self._start_menu_roots = start_menu_roots
+        self._desktop_roots = desktop_roots
+        self._which_fn = which_fn
+        self._enum_windows_fn = enum_windows_fn
         self._launch_fn = launch_fn or win32_launch_target
         self._focus_fn = focus_fn or self._default_focus_window
         self._layout_fn = layout_fn or win32_apply_window_layout
@@ -755,6 +1060,8 @@ class DesktopCommander:
         self._cancel_event = threading.Event()
         self._countdown_active = False
         self._start_menu_cache: dict[str, Path] = {}
+        self._desktop_cache: dict[str, Path] = {}
+        self._path_bin_cache: dict[str, str] = {}
         self._apps_map: dict[str, str] = {}
         self._links_map: dict[str, str] = {}
         self._rebuild_indices()
@@ -773,8 +1080,12 @@ class DesktopCommander:
             }
             if self.config.scan_start_menu:
                 self._start_menu_cache = scan_start_menu_shortcuts(self._start_menu_roots)
+                self._desktop_cache = scan_desktop_shortcuts(self._desktop_roots)
+                self._path_bin_cache = discover_path_binaries(self._which_fn)
             else:
                 self._start_menu_cache = {}
+                self._desktop_cache = {}
+                self._path_bin_cache = {}
 
     def update_config(self, config: DesktopCommanderConfig) -> None:
         with self._lock:
@@ -829,20 +1140,17 @@ class DesktopCommander:
             links = dict(self._links_map)
             apps = dict(self._apps_map)
             shortcuts = dict(self._start_menu_cache)
+            desktop_shortcuts = dict(self._desktop_cache)
+            path_bins = dict(self._path_bin_cache)
 
-        # 1. Exact matches (priority: links -> apps -> Start Menu)
-        for cand in candidates:
-            if cand in links:
-                return cand, links[cand]
-        for cand in candidates:
-            if cand in apps:
-                return cand, apps[cand]
-        for cand in candidates:
-            if cand in shortcuts:
-                return cand, str(shortcuts[cand])
+        # 1. Exact matches (priority: user links -> user apps -> Start Menu -> Desktop -> PATH)
+        for source in (links, apps, shortcuts, desktop_shortcuts, path_bins):
+            for cand in candidates:
+                if cand in source:
+                    return cand, str(source[cand])
 
-        # 2. Substring / fuzzy matches (links -> apps -> Start Menu)
-        for source in (links, apps, shortcuts):
+        # 2. Substring / fuzzy matches
+        for source in (links, apps, shortcuts, desktop_shortcuts, path_bins):
             keys = list(source.keys())
             for cand in candidates:
                 if len(cand) < 2:
@@ -923,6 +1231,10 @@ class DesktopCommander:
             target = _strip_fillers(launch_match.group(1).strip())
             if not target or len(target.split()) > 5:
                 return None
+            # Multi-step in-app requests (e.g. "mở spotify bật nhạc") belong to GUI Handoff
+            padded_target = f" {target} "
+            if any(m in padded_target for m in _MULTISTEP_LAUNCH_MARKERS):
+                return None
             # Guard against coding sentences like "mở file config.py" unless target matches a known alias
             if any(h in target for h in _CODING_HINTS) and not self._has_known_alias(target):
                 return None
@@ -930,6 +1242,117 @@ class DesktopCommander:
                 return [DesktopAction(action="launch_app", target=target)]
 
         return None
+
+    def is_gui_automation_request(self, text: str) -> bool:
+        """Classify whether a non-Fast-Path request requires autonomous Windows GUI automation."""
+        norm = normalize_command_text(text)
+        if not norm:
+            return False
+
+        # Never misroute coding/development prompts to GUI automation
+        if any(hint in norm for hint in _CODING_HINTS):
+            return False
+
+        # Pure compound launch+media commands (e.g. "mở valorant rồi tắt tiếng nhạc") stay on local multi-intent
+        padded = f" {norm} "
+        if any(phrase in norm for phrase in _GUI_DIRECT_NAV_PHRASES):
+            return True
+
+        has_verb = any(v in padded or norm.startswith(v.strip()) for v in _GUI_INTERACTION_VERBS)
+        with self._lock:
+            known_apps = set(self._apps_map) | set(self._start_menu_cache) | set(self._desktop_cache)
+        has_ui_noun = any(n in norm for n in _GUI_APP_OR_UI_NOUNS) or any(
+            len(app) >= 3 and f" {app} " in padded for app in known_apps
+        )
+        if has_verb and has_ui_noun:
+            return True
+
+        # Optional fail-open Local LLM GUI classifier (only when a UI noun is present)
+        if self.config.use_llm_intent_parser and has_ui_noun and len(norm.split()) >= 4:
+            if any(marker in padded for marker in _COMPOUND_MARKERS):
+                return False
+            return self._classify_gui_with_local_llm(text)
+
+        return False
+
+    def _classify_gui_with_local_llm(self, text: str) -> bool:
+        payload: dict[str, Any] = {
+            "model": self.post_process_config.model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "Classify whether the user wants you to operate Windows desktop GUI apps "
+                        "(clicking, navigating menus/channels/settings on screen) versus normal coding/Q&A chat. "
+                        'Return ONLY JSON: {"route":"gui_automation"} or {"route":"chat"}.'
+                    ),
+                },
+                {"role": "user", "content": text.strip()},
+            ],
+            "temperature": 0.0,
+            "max_tokens": 32,
+            "stream": False,
+        }
+        if self.post_process_config.reasoning_effort:
+            payload["reasoning_effort"] = self.post_process_config.reasoning_effort
+
+        url = f"{self.post_process_config.base_url.rstrip('/')}/chat/completions"
+        req = urllib.request.Request(
+            url=url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        opener = self._llm_opener_fn or urllib.request.urlopen
+        timeout = max(0.2, float(self.config.llm_timeout_sec))
+        try:
+            with opener(req, timeout) as resp:
+                raw_bytes = resp.read()
+            parsed = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+            content = str(parsed["choices"][0]["message"]["content"] or "").strip()
+            cleaned = _CODE_FENCE_RE.sub("", _THINK_BLOCK_RE.sub("", content).strip()).strip()
+            data = json.loads(cleaned)
+            return isinstance(data, dict) and str(data.get("route", "")).strip().lower() == "gui_automation"
+        except Exception:
+            return False
+
+    def route(
+        self,
+        transcript: str,
+        game_blocklist: list[str] | None = None,
+    ) -> DesktopRouteResult:
+        """2-Tier Router: Fast Path (<50ms) -> Autonomous GUI Handoff -> Normal Chat."""
+        cleaned = transcript.strip()
+        if not self.config.enabled or not cleaned:
+            return DesktopRouteResult(route="chat", original_text=transcript)
+
+        # Tier 1: Deterministic Fast Path (<50ms, 0 cloud tokens)
+        det_actions = self.parse_deterministic(cleaned)
+        if det_actions:
+            res = self.execute_actions(det_actions, used_llm=False)
+            return DesktopRouteResult(route="fast_path", original_text=transcript, fast_result=res)
+
+        # Tier 2: Autonomous GUI Handoff (Antigravity + windows-mcp) for multi-step screen/app tasks
+        if self.is_gui_automation_request(cleaned):
+            ctx = capture_desktop_context(
+                enum_windows_fn=self._enum_windows_fn,
+                get_window_fn=self._get_window_fn,
+            )
+            prompt = format_gui_handoff_prompt(cleaned, ctx, game_blocklist=game_blocklist)
+            return DesktopRouteResult(
+                route="gui_handoff",
+                original_text=transcript,
+                handoff_prompt=prompt,
+                desktop_context=ctx,
+            )
+
+        # Tier 1b: Optional Local LLM multi-action fast commands (e.g. launch + mute)
+        llm_actions = self.parse_with_local_llm(cleaned)
+        if llm_actions:
+            res = self.execute_actions(llm_actions, used_llm=True)
+            return DesktopRouteResult(route="fast_path", original_text=transcript, fast_result=res)
+
+        return DesktopRouteResult(route="chat", original_text=transcript)
 
     def parse_with_local_llm(self, transcript: str) -> list[DesktopAction] | None:
         """Fail-open Local LLM multi-intent parser using LM Studio OpenAI-compatible API."""
