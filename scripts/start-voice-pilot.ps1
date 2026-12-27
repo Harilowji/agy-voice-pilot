@@ -1,11 +1,16 @@
 <#
 .SYNOPSIS
-    One-click launcher for agy-voice-pilot.
+    One-click launcher for agy-voice-pilot v0.3.0 (Desktop Voice Chatbot App & HUD).
 
 .DESCRIPTION
     Resolves the repository root dynamically, enforces UTF-8 I/O, optionally applies
     `uv_cache_dir` from `config.local.json` if present, and launches `agy-voice-pilot`
     from the project `.venv` (or via `uv run`).
+
+.EXAMPLE
+    .\scripts\start-voice-pilot.ps1              # Launch Desktop Voice Chatbot App (--app)
+    .\scripts\start-voice-pilot.ps1 --hud        # Classic floating tkinter HUD only
+    .\scripts\start-voice-pilot.ps1 --web-only   # Headless local server without opening browser
 #>
 [CmdletBinding()]
 param(

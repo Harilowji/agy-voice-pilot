@@ -293,6 +293,60 @@ def write_sample_wav(path: Path, duration_sec: float = 0.6, sample_rate: int = 1
     return path
 
 
+def list_audio_input_devices(
+    query_devices_fn: Callable[[], Any] | None = None,
+    default_input_index: int | None = None,
+) -> list[dict[str, Any]]:
+    """Return available microphone input devices safely (empty list on headless/CI hosts)."""
+    try:
+        if query_devices_fn is not None:
+            raw_devices = query_devices_fn()
+            default_in = default_input_index
+        else:
+            import sounddevice as sd
+
+            raw_devices = sd.query_devices()
+            default_in = default_input_index
+            if default_in is None:
+                try:
+                    dev_pair = sd.default.device
+                    if isinstance(dev_pair, (list, tuple)) and len(dev_pair) >= 1 and dev_pair[0] is not None:
+                        default_in = int(dev_pair[0])
+                    elif isinstance(dev_pair, int):
+                        default_in = int(dev_pair)
+                except Exception:
+                    default_in = None
+    except Exception as exc:
+        logger.debug("Audio input device query unavailable: %s", exc)
+        return []
+
+    devices: list[dict[str, Any]] = []
+    try:
+        for idx, dev in enumerate(raw_devices):
+            if not isinstance(dev, dict):
+                try:
+                    dev = dict(dev)
+                except Exception:
+                    continue
+            max_in = int(dev.get("max_input_channels", 0) or 0)
+            if max_in <= 0:
+                continue
+            name = str(dev.get("name", f"Input {idx}")).strip() or f"Input {idx}"
+            devices.append(
+                {
+                    "index": int(dev.get("index", idx)),
+                    "name": name,
+                    "channels": max_in,
+                    "default_samplerate": int(float(dev.get("default_samplerate", 16000) or 16000)),
+                    "is_default": default_in is not None and int(dev.get("index", idx)) == default_in,
+                }
+            )
+    except Exception as exc:
+        logger.debug("Failed to parse audio devices: %s", exc)
+        return []
+    return devices
+
+
 class AudioRecorder:
     """Low-latency microphone recorder using sounddevice with instant emergency abort."""
 
@@ -301,11 +355,13 @@ class AudioRecorder:
         sample_rate: int = 16000,
         max_duration_sec: float = 60.0,
         on_level: Callable[[float], None] | None = None,
+        input_device: int | str | None = None,
     ) -> None:
         self.sample_rate = sample_rate
         self.max_duration_sec = max(1.0, float(max_duration_sec))
         self._max_samples = max(1, int(self.sample_rate * self.max_duration_sec))
         self._on_level = on_level
+        self._input_device: int | str | None = input_device
         self._lock = threading.Lock()
         self._chunks: list[np.ndarray] = []
         self._collected_samples = 0
@@ -315,6 +371,51 @@ class AudioRecorder:
         self._starting = False
         self._capturing_chunk = False
         self._aborted = False
+
+    @property
+    def input_device(self) -> int | str | None:
+        with self._lock:
+            return self._input_device
+
+    def set_input_device(self, device: int | str | None) -> None:
+        with self._lock:
+            self._input_device = None if device == "" else device
+
+    def _open_input_stream(self, sd_module: Any, callback: Callable[..., Any]) -> Any:
+        with self._lock:
+            chosen = self._input_device
+
+        kwargs: dict[str, Any] = {
+            "samplerate": self.sample_rate,
+            "channels": 1,
+            "dtype": "float32",
+            "callback": callback,
+        }
+        if chosen is not None:
+            stream: Any = None
+            try:
+                stream = sd_module.InputStream(device=chosen, **kwargs)
+                stream.start()
+                return stream
+            except Exception as exc:
+                if stream is not None:
+                    try:
+                        stream.abort()
+                    except Exception:
+                        pass
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+                logger.warning(
+                    "Configured microphone %r unavailable (%s) — falling back to system default.",
+                    chosen,
+                    exc,
+                )
+
+        stream = sd_module.InputStream(**kwargs)
+        stream.start()
+        return stream
 
     @property
     def is_recording(self) -> bool:
@@ -364,13 +465,7 @@ class AudioRecorder:
 
         stream: Any = None
         try:
-            stream = sd.InputStream(
-                samplerate=self.sample_rate,
-                channels=1,
-                dtype="float32",
-                callback=_callback,
-            )
-            stream.start()
+            stream = self._open_input_stream(sd, _callback)
         except Exception:
             if stream is not None:
                 try:
@@ -491,19 +586,24 @@ class AudioRecorder:
                 done_event.set()
                 raise sd.CallbackStop
 
+        stream: Any = None
         try:
-            with sd.InputStream(
-                samplerate=self.sample_rate,
-                channels=1,
-                dtype="float32",
-                callback=_callback,
-            ):
-                while not done_event.wait(timeout=0.05):
-                    if cancel_event.is_set() or self._recording or self._starting:
-                        break
+            stream = self._open_input_stream(sd, _callback)
+            while not done_event.wait(timeout=0.05):
+                if cancel_event.is_set() or self._recording or self._starting:
+                    break
         except Exception:
             return np.zeros(0, dtype=np.float32)
         finally:
+            if stream is not None:
+                try:
+                    stream.stop()
+                except Exception:
+                    pass
+                try:
+                    stream.close()
+                except Exception:
+                    pass
             with self._lock:
                 self._capturing_chunk = False
 

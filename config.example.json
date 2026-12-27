@@ -14,6 +14,7 @@
     "sample_rate": 16000,
     "beam_size": 3,
     "vad_filter": true,
+    "input_device": null,
     "initial_prompt": "",
     "initial_prompt_vi": "Antigravity, GitHub, Windows, CapCut, Playwright, PowerShell, VS Code, Chrome, npm, pytest, uvx, windows-mcp, dừng lại, hủy, ngưng, tắt ngay.",
     "initial_prompt_en": "Antigravity, GitHub, Windows, CapCut, Playwright, PowerShell, VS Code, Chrome, npm, pytest, uvx, windows-mcp, stop, abort, cancel."
@@ -111,5 +112,35 @@
       "review diff": "Review the current git diff for bugs, edge cases, and missing tests.",
       "kiểm tra test": "Chạy ruff check và pytest rồi tóm tắt kết quả ngắn gọn."
     }
+  },
+  "desktop_commander": {
+    "enabled": true,
+    "use_llm_intent_parser": true,
+    "scan_start_menu": true,
+    "apps": {
+      "vscode": "code",
+      "chrome": "chrome",
+      "edge": "msedge",
+      "terminal": "wt",
+      "discord": "discord://",
+      "notepad": "notepad",
+      "explorer": "explorer"
+    },
+    "links": {
+      "youtube": "https://youtube.com",
+      "github": "https://github.com",
+      "gmail": "https://mail.google.com"
+    }
+  },
+  "ui": {
+    "host": "127.0.0.1",
+    "port": 8765,
+    "auto_open_browser": true,
+    "app_window_mode": true,
+    "default_engine": "antigravity",
+    "antigravity_mode": "cli",
+    "workspace_dir": "",
+    "auto_read_tts": true,
+    "show_mini_hud": false
   }
 }

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agy-voice-pilot"
-version = "0.2.0"
+version = "0.3.0"
 description = "Two-way voice assistant and OS-level 3-layer emergency-stop pilot for Antigravity and Windows coding agents with windows-mcp."
 readme = "README.md"
 license = { text = "MIT" }
@@ -28,15 +28,19 @@ classifiers = [
 dependencies = [
     "av>=12.0.0,<17.0.0",
     "edge-tts>=6.1.12",
+    "fastapi>=0.115.0",
     "faster-whisper>=1.1.0",
     "numpy>=1.26.0",
     "psutil>=6.0.0",
     "pynput>=1.7.7",
     "sounddevice>=0.5.0",
+    "uvicorn>=0.32.0",
+    "websockets>=13.0",
 ]
 
 [project.optional-dependencies]
 dev = [
+    "httpx>=0.27.0",
     "pytest>=8.3.0",
     "ruff>=0.6.0",
 ]
@@ -53,6 +57,7 @@ packages = ["src/agy_voice_pilot"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "src/agy_voice_pilot/assets/tts_phonetics.json" = "agy_voice_pilot/assets/tts_phonetics.json"
+"src/agy_voice_pilot/web_ui" = "agy_voice_pilot/web_ui"
 
 [tool.uv]
 required-environments = [

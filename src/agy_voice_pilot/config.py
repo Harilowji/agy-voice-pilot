@@ -38,6 +38,7 @@ DEFAULT_CONFIG_DICT: dict[str, Any] = {
         "sample_rate": 16000,
         "beam_size": 3,
         "vad_filter": True,
+        "input_device": None,
         "initial_prompt": "",
         "initial_prompt_vi": (
             "Antigravity, GitHub, Windows, CapCut, Playwright, PowerShell, "
@@ -142,6 +143,38 @@ DEFAULT_CONFIG_DICT: dict[str, Any] = {
             "kiểm tra test": "Chạy ruff check và pytest rồi tóm tắt kết quả ngắn gọn.",
         },
     },
+    "desktop_commander": {
+        "enabled": True,
+        "use_llm_intent_parser": True,
+        "scan_start_menu": True,
+        "llm_timeout_sec": 0.8,
+        "close_window_countdown_sec": 1.5,
+        "apps": {
+            "vscode": "code",
+            "chrome": "chrome",
+            "edge": "msedge",
+            "terminal": "wt",
+            "discord": "discord://",
+            "notepad": "notepad",
+            "explorer": "explorer",
+        },
+        "links": {
+            "youtube": "https://youtube.com",
+            "github": "https://github.com",
+            "gmail": "https://mail.google.com",
+        },
+    },
+    "ui": {
+        "host": "127.0.0.1",
+        "port": 8765,
+        "auto_open_browser": True,
+        "app_window_mode": True,
+        "default_engine": "antigravity",
+        "antigravity_mode": "cli",
+        "workspace_dir": "",
+        "auto_read_tts": True,
+        "show_mini_hud": False,
+    },
 }
 
 FLAT_PATH_KEYS = ("whisper_model_dir", "temp_dir", "reply_file", "uv_cache_dir")
@@ -171,6 +204,7 @@ class SttConfig:
     sample_rate: int = 16000
     beam_size: int = 3
     vad_filter: bool = True
+    input_device: int | str | None = None
     initial_prompt: str = ""
     initial_prompt_vi: str = ""
     initial_prompt_en: str = ""
@@ -246,6 +280,30 @@ class VoiceMacrosConfig:
 
 
 @dataclass
+class DesktopCommanderConfig:
+    enabled: bool = True
+    use_llm_intent_parser: bool = True
+    scan_start_menu: bool = True
+    llm_timeout_sec: float = 0.8
+    close_window_countdown_sec: float = 1.5
+    apps: dict[str, str] = field(default_factory=dict)
+    links: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class UiConfig:
+    host: str = "127.0.0.1"
+    port: int = 8765
+    auto_open_browser: bool = True
+    app_window_mode: bool = True
+    default_engine: str = "antigravity"
+    antigravity_mode: str = "cli"
+    workspace_dir: str = ""
+    auto_read_tts: bool = True
+    show_mini_hud: bool = False
+
+
+@dataclass
 class AppConfig:
     project_root: Path
     language: str
@@ -258,6 +316,8 @@ class AppConfig:
     hud: HudConfig
     post_process: PostProcessConfig = field(default_factory=PostProcessConfig)
     voice_macros: VoiceMacrosConfig = field(default_factory=VoiceMacrosConfig)
+    desktop_commander: DesktopCommanderConfig = field(default_factory=DesktopCommanderConfig)
+    ui: UiConfig = field(default_factory=UiConfig)
 
     @property
     def active_voice(self) -> str:
@@ -389,6 +449,11 @@ def load_config(
         merged.setdefault("post_process", {})["mode"] = (
             env_map["AGY_VOICE_POST_PROCESS_MODE"].strip().lower()
         )
+    if env_map.get("AGY_VOICE_UI_PORT"):
+        try:
+            merged.setdefault("ui", {})["port"] = int(env_map["AGY_VOICE_UI_PORT"].strip())
+        except ValueError:
+            pass
 
     raw_paths = merged["paths"]
     uv_cache_raw = str(raw_paths.get("uv_cache_dir", "") or "").strip()
@@ -413,6 +478,16 @@ def load_config(
         else VoiceMacrosConfig()
     )
 
+    raw_desktop_cmd = merged.get("desktop_commander")
+    desktop_cmd_cfg = (
+        DesktopCommanderConfig(**raw_desktop_cmd)
+        if isinstance(raw_desktop_cmd, dict)
+        else DesktopCommanderConfig()
+    )
+
+    raw_ui = merged.get("ui")
+    ui_cfg = UiConfig(**raw_ui) if isinstance(raw_ui, dict) else UiConfig()
+
     cfg = AppConfig(
         project_root=root,
         language=str(merged.get("language", "vi")),
@@ -425,8 +500,151 @@ def load_config(
         hud=HudConfig(**merged["hud"]),
         post_process=post_process_cfg,
         voice_macros=voice_macros_cfg,
+        desktop_commander=desktop_cmd_cfg,
+        ui=ui_cfg,
     )
 
     if create_dirs:
         cfg.ensure_directories()
     return cfg
+
+
+_SAFE_EDITABLE_FIELDS: dict[str, set[str]] = {
+    "stt": {"input_device"},
+    "dispatcher": {"default_mode", "auto_send_countdown_sec"},
+    "post_process": {
+        "enabled",
+        "base_url",
+        "model",
+        "mode",
+        "timeout_sec",
+        "temperature",
+        "max_tokens",
+        "reasoning_effort",
+        "glossary",
+    },
+    "tts": {"enabled", "voice_vi", "voice_vi_alt", "voice_en", "rate", "volume"},
+    "hotkeys": {"push_to_talk", "emergency_stop", "read_clipboard"},
+    "voice_macros": {"enabled", "prompts"},
+    "desktop_commander": {"enabled", "use_llm_intent_parser", "scan_start_menu", "apps", "links"},
+    "emergency_stop": {"mouse_corner_failsafe", "send_ctrl_c_on_stop", "beep_on_stop"},
+    "ui": {
+        "port",
+        "default_engine",
+        "antigravity_mode",
+        "workspace_dir",
+        "auto_read_tts",
+        "show_mini_hud",
+        "app_window_mode",
+    },
+}
+
+
+def sanitize_editable_config_patch(patch: dict[str, Any]) -> dict[str, Any]:
+    """Validate and filter user config edits strictly to safe, non-destructive settings."""
+    if not isinstance(patch, dict):
+        raise ValueError("Config update payload must be a JSON object")
+
+    cleaned: dict[str, Any] = {}
+    if "language" in patch:
+        lang = str(patch["language"]).strip().lower()
+        if lang not in {"vi", "en"}:
+            raise ValueError("language must be 'vi' or 'en'")
+        cleaned["language"] = lang
+
+    for section, allowed_keys in _SAFE_EDITABLE_FIELDS.items():
+        raw_section = patch.get(section)
+        if raw_section is None:
+            continue
+        if not isinstance(raw_section, dict):
+            raise ValueError(f"Section '{section}' must be an object")
+        sec_clean: dict[str, Any] = {}
+        for key, value in raw_section.items():
+            if key not in allowed_keys:
+                raise ValueError(f"Field '{section}.{key}' is not editable via UI")
+            if section == "stt" and key == "input_device":
+                if value is None or value == "":
+                    sec_clean[key] = None
+                elif isinstance(value, bool):
+                    raise ValueError("stt.input_device must be an integer index, device name, or null")
+                elif isinstance(value, int):
+                    if value < 0:
+                        raise ValueError("stt.input_device index must be >= 0")
+                    sec_clean[key] = value
+                elif isinstance(value, str):
+                    stripped = value.strip()
+                    if not stripped:
+                        sec_clean[key] = None
+                    elif stripped.isdigit():
+                        sec_clean[key] = int(stripped)
+                    else:
+                        sec_clean[key] = stripped
+                else:
+                    raise ValueError("stt.input_device must be an integer index, device name, or null")
+            elif section == "dispatcher" and key == "default_mode":
+                val = str(value).strip().upper()
+                if val not in {"SAFE_PASTE", "AUTO_SEND"}:
+                    raise ValueError("dispatcher.default_mode must be SAFE_PASTE or AUTO_SEND")
+                sec_clean[key] = val
+            elif section == "post_process" and key == "mode":
+                val = str(value).strip().lower()
+                if val not in {"clean", "polish"}:
+                    raise ValueError("post_process.mode must be 'clean' or 'polish'")
+                sec_clean[key] = val
+            elif section == "post_process" and key == "glossary":
+                if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+                    raise ValueError("post_process.glossary must be a list of strings")
+                sec_clean[key] = [x.strip() for x in value if x.strip()]
+            elif section == "voice_macros" and key == "prompts":
+                if not isinstance(value, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str) for k, v in value.items()
+                ):
+                    raise ValueError("voice_macros.prompts must be a string-to-string mapping")
+                sec_clean[key] = {k.strip(): v.strip() for k, v in value.items() if k.strip()}
+            elif section == "desktop_commander" and key in {"apps", "links"}:
+                if not isinstance(value, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str) for k, v in value.items()
+                ):
+                    raise ValueError(f"desktop_commander.{key} must be a string-to-string mapping")
+                sec_clean[key] = {k.strip(): v.strip() for k, v in value.items() if k.strip() and v.strip()}
+            elif section == "ui" and key == "port":
+                port = int(value)
+                if not (1024 <= port <= 65535):
+                    raise ValueError("ui.port must be between 1024 and 65535")
+                sec_clean[key] = port
+            elif section == "ui" and key == "default_engine":
+                eng = str(value).strip().lower()
+                if eng not in {"lm_studio", "antigravity"}:
+                    raise ValueError("ui.default_engine must be 'lm_studio' or 'antigravity'")
+                sec_clean[key] = eng
+            elif section == "ui" and key == "antigravity_mode":
+                mode_val = str(value).strip().lower()
+                if mode_val not in {"cli", "window_bridge"}:
+                    raise ValueError("ui.antigravity_mode must be 'cli' or 'window_bridge'")
+                sec_clean[key] = mode_val
+            elif section == "ui" and key == "workspace_dir":
+                sec_clean[key] = str(value).strip()
+            else:
+                sec_clean[key] = value
+        if sec_clean:
+            cleaned[section] = sec_clean
+    return cleaned
+
+
+def save_local_config_updates(local_path: Path, patch: dict[str, Any]) -> dict[str, Any]:
+    """Atomically merge validated safe updates into config.local.json (UTF-8, no BOM)."""
+    validated = sanitize_editable_config_patch(patch)
+    existing: dict[str, Any] = {}
+    if local_path.is_file():
+        existing = _load_json_file(local_path)
+
+    merged = _deep_merge(existing, validated)
+    serialized = json.dumps(merged, indent=2, ensure_ascii=False) + "\n"
+    # Validate round-trip JSON before touching disk
+    json.loads(serialized)
+
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = local_path.with_name(f"{local_path.name}.tmp.{os.getpid()}")
+    tmp_path.write_text(serialized, encoding="utf-8")
+    os.replace(tmp_path, local_path)
+    return merged

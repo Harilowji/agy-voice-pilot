@@ -1,0 +1,1139 @@
+"""v0.4.0 Desktop Commander: voice App/Game Launcher, Window & Dual-Monitor Manager, Media & Deep-Links."""
+
+from __future__ import annotations
+
+import ctypes
+import difflib
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+import psutil
+
+from .config import DesktopCommanderConfig, PostProcessConfig
+from .dispatcher import WindowInfo, focus_target_window, get_foreground_window_info
+
+logger = logging.getLogger(__name__)
+
+DesktopActionType = Literal[
+    "launch_app",
+    "focus_window",
+    "window_layout",
+    "media_control",
+    "close_window",
+]
+
+ALLOWED_ACTIONS: frozenset[str] = frozenset(
+    {"launch_app", "focus_window", "window_layout", "media_control", "close_window"}
+)
+ALLOWED_LAYOUT_TARGETS: frozenset[str] = frozenset(
+    {"maximize", "minimize", "snap_left", "snap_right", "move_other_monitor"}
+)
+ALLOWED_MEDIA_TARGETS: frozenset[str] = frozenset(
+    {"volume_up", "volume_down", "volume_mute", "play_pause", "next_track", "prev_track"}
+)
+
+# Protected host/OS processes that close_window MUST NEVER close accidentally
+_PROTECTED_CLOSE_STEMS: frozenset[str] = frozenset(
+    {
+        "antigravity",
+        "code",
+        "windowsterminal",
+        "pwsh",
+        "powershell",
+        "cmd",
+        "explorer",
+        "dwm",
+        "csrss",
+        "winlogon",
+        "shellexperiencehost",
+        "startmenuexperiencehost",
+        "searchhost",
+        "taskmgr",
+        "python",
+        "pythonw",
+    }
+)
+
+# Win32 constants
+_SW_MAXIMIZE = 3
+_SW_MINIMIZE = 6
+_SW_RESTORE = 9
+_WM_CLOSE = 0x0010
+_MONITOR_DEFAULTTONEAREST = 2
+_INPUT_KEYBOARD = 1
+_KEYEVENTF_KEYUP = 0x0002
+
+_MEDIA_VK_MAP: dict[str, int] = {
+    "volume_mute": 0xAD,
+    "volume_down": 0xAE,
+    "volume_up": 0xAF,
+    "next_track": 0xB0,
+    "prev_track": 0xB1,
+    "play_pause": 0xB3,
+}
+
+_STRIP_PUNCT_RE = re.compile(r"[^\w\sÀ-ỹ:/.\-]", re.UNICODE)
+_THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
+_LEADING_FILLERS: tuple[str, ...] = (
+    "làm ơn ",
+    "hãy ",
+    "giúp tôi ",
+    "giúp mình ",
+    "giúp tui ",
+    "giùm tôi ",
+    "giùm mình ",
+    "giùm tui ",
+    "cho tôi ",
+    "cho mình ",
+    "cho tui ",
+    "please ",
+    "hey ",
+)
+
+_TRAILING_FILLERS: tuple[str, ...] = (
+    " giúp tôi",
+    " giúp mình",
+    " giúp tui",
+    " giùm tôi",
+    " giùm mình",
+    " giùm tui",
+    " cho tôi",
+    " cho mình",
+    " cho tui",
+    " đi ạ",
+    " đi nha",
+    " đi nhé",
+    " đi",
+    " nhé",
+    " nha",
+    " với",
+    " ngay",
+    " please",
+    " now",
+)
+
+_COMPOUND_MARKERS: tuple[str, ...] = (
+    " rồi ",
+    " sau đó ",
+    " xong rồi ",
+    " và tắt ",
+    " và bật ",
+    " và mở ",
+    " và chuyển ",
+    " và giảm ",
+    " và tăng ",
+    " and then ",
+    " then ",
+)
+
+_CODING_HINTS: tuple[str, ...] = (
+    ".py",
+    ".js",
+    ".ts",
+    ".tsx",
+    ".json",
+    ".md",
+    ".ps1",
+    ".yaml",
+    ".yml",
+    "hàm ",
+    "function ",
+    "class ",
+    "refactor",
+    "pytest",
+    "ruff",
+    "pull request",
+    "git diff",
+    "git commit",
+    "bug ",
+    "debug ",
+    "file ",
+    "module ",
+    "endpoint",
+)
+
+_DESKTOP_CUES: tuple[str, ...] = (
+    "mở ",
+    "bật ",
+    "tắt ",
+    "âm lượng",
+    "volume",
+    "nhạc",
+    "music",
+    "màn phụ",
+    "màn hình",
+    "monitor",
+    "chia trái",
+    "chia phải",
+    "snap ",
+    "phóng to",
+    "thu nhỏ",
+    "maximize",
+    "minimize",
+    "chuyển sang",
+    "chuyển qua",
+    "switch to",
+    "focus ",
+    "đóng cửa sổ",
+    "close window",
+    "qua bài",
+    "bài trước",
+    "next track",
+    "prev track",
+    "mute",
+    "pause",
+    "open ",
+    "launch ",
+    "discord",
+    "youtube",
+    "valorant",
+    "spotify",
+    "chrome",
+)
+
+_LAYOUT_PHRASES: dict[str, str] = {
+    "phóng to": "maximize",
+    "phóng to cửa sổ": "maximize",
+    "toàn màn hình": "maximize",
+    "full màn hình": "maximize",
+    "maximize": "maximize",
+    "maximize window": "maximize",
+    "thu nhỏ": "minimize",
+    "thu nhỏ cửa sổ": "minimize",
+    "ẩn cửa sổ": "minimize",
+    "minimize": "minimize",
+    "minimize window": "minimize",
+    "chia trái": "snap_left",
+    "gắn trái": "snap_left",
+    "đẩy sang trái": "snap_left",
+    "đẩy qua trái": "snap_left",
+    "chia màn hình trái": "snap_left",
+    "snap left": "snap_left",
+    "tile left": "snap_left",
+    "left half": "snap_left",
+    "chia phải": "snap_right",
+    "gắn phải": "snap_right",
+    "đẩy sang phải": "snap_right",
+    "đẩy qua phải": "snap_right",
+    "chia màn hình phải": "snap_right",
+    "snap right": "snap_right",
+    "tile right": "snap_right",
+    "right half": "snap_right",
+    "đẩy sang màn phụ": "move_other_monitor",
+    "đẩy qua màn phụ": "move_other_monitor",
+    "chuyển sang màn phụ": "move_other_monitor",
+    "chuyển qua màn phụ": "move_other_monitor",
+    "sang màn phụ": "move_other_monitor",
+    "qua màn phụ": "move_other_monitor",
+    "đẩy sang màn hình phụ": "move_other_monitor",
+    "chuyển màn hình": "move_other_monitor",
+    "đổi màn hình": "move_other_monitor",
+    "move to other monitor": "move_other_monitor",
+    "move to next monitor": "move_other_monitor",
+    "move other monitor": "move_other_monitor",
+    "other monitor": "move_other_monitor",
+    "next monitor": "move_other_monitor",
+    "switch monitor": "move_other_monitor",
+}
+
+_MEDIA_PHRASES: dict[str, str] = {
+    "tăng âm lượng": "volume_up",
+    "tăng volume": "volume_up",
+    "to tiếng lên": "volume_up",
+    "mở to tiếng": "volume_up",
+    "volume up": "volume_up",
+    "louder": "volume_up",
+    "turn up volume": "volume_up",
+    "increase volume": "volume_up",
+    "giảm âm lượng": "volume_down",
+    "giảm volume": "volume_down",
+    "nhỏ tiếng lại": "volume_down",
+    "giảm tiếng": "volume_down",
+    "volume down": "volume_down",
+    "quieter": "volume_down",
+    "turn down volume": "volume_down",
+    "decrease volume": "volume_down",
+    "tắt tiếng": "volume_mute",
+    "tắt âm": "volume_mute",
+    "tắt âm lượng": "volume_mute",
+    "tắt tiếng nhạc": "volume_mute",
+    "bật lại tiếng": "volume_mute",
+    "mute": "volume_mute",
+    "mute volume": "volume_mute",
+    "mute audio": "volume_mute",
+    "unmute": "volume_mute",
+    "tạm dừng nhạc": "play_pause",
+    "dừng nhạc": "play_pause",
+    "phát nhạc": "play_pause",
+    "tiếp tục nhạc": "play_pause",
+    "bật nhạc": "play_pause",
+    "play music": "play_pause",
+    "pause music": "play_pause",
+    "play pause": "play_pause",
+    "resume music": "play_pause",
+    "qua bài": "next_track",
+    "chuyển bài": "next_track",
+    "bài tiếp": "next_track",
+    "bài tiếp theo": "next_track",
+    "next track": "next_track",
+    "next song": "next_track",
+    "skip song": "next_track",
+    "skip track": "next_track",
+    "bài trước": "prev_track",
+    "lùi bài": "prev_track",
+    "quay lại bài trước": "prev_track",
+    "previous track": "prev_track",
+    "previous song": "prev_track",
+    "prev track": "prev_track",
+}
+
+_CLOSE_PHRASES: frozenset[str] = frozenset(
+    {
+        "đóng cửa sổ này",
+        "đóng cửa sổ",
+        "tắt cửa sổ này",
+        "close window",
+        "close this window",
+        "close active window",
+    }
+)
+
+_FOCUS_PREFIX_RE = re.compile(
+    r"^(?:chuyển sang|chuyển qua|focus|switch to|activate)\s+(?:cửa sổ\s+|app\s+|ứng dụng\s+)?(.+)$",
+    re.IGNORECASE,
+)
+
+_LAUNCH_PREFIX_RE = re.compile(
+    r"^(?:mở|bật|khởi động|open|launch|start)\s+"
+    r"(?:(?:giùm|giúp|cho)\s+(?:tui|tôi|mình)\s+)?"
+    r"(?:app\s+|ứng dụng\s+|game\s+|trang\s+|web\s+|kênh\s+|channel\s+)?(.+)$",
+    re.IGNORECASE,
+)
+
+_SKIP_LNK_WORDS: tuple[str, ...] = (
+    "uninstall",
+    "readme",
+    "manual",
+    "license",
+    "website",
+    "help",
+    "release notes",
+    "documentation",
+)
+
+
+@dataclass(frozen=True)
+class MonitorRect:
+    left: int
+    top: int
+    right: int
+    bottom: int
+    handle: int = 0
+
+    @property
+    def width(self) -> int:
+        return max(1, self.right - self.left)
+
+    @property
+    def height(self) -> int:
+        return max(1, self.bottom - self.top)
+
+
+@dataclass(frozen=True)
+class DesktopAction:
+    action: DesktopActionType
+    target: str = ""
+
+
+@dataclass(frozen=True)
+class DesktopCommandResult:
+    handled: bool
+    summary: str
+    actions: list[DesktopAction] = field(default_factory=list)
+    used_llm: bool = False
+    cancelled: bool = False
+
+
+def normalize_command_text(text: str) -> str:
+    """Normalize Vietnamese/English command text for matching."""
+    raw = text.strip()
+    if raw.startswith("/"):
+        raw = raw[1:].strip()
+    cleaned = _STRIP_PUNCT_RE.sub(" ", raw.lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _strip_fillers(normalized: str) -> str:
+    out = normalized
+    changed = True
+    while changed and out:
+        changed = False
+        for prefix in _LEADING_FILLERS:
+            if out.startswith(prefix):
+                out = out[len(prefix) :].strip()
+                changed = True
+        for suffix in _TRAILING_FILLERS:
+            if out.endswith(suffix):
+                out = out[: -len(suffix)].strip()
+                changed = True
+    return out
+
+
+def _normalize_alias_key(name: str) -> str:
+    cleaned = re.sub(r"[^\w\sÀ-ỹ]", " ", name.lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def scan_start_menu_shortcuts(roots: list[Path] | None = None) -> dict[str, Path]:
+    """Scan Windows Start Menu Programs folders and map normalized app names -> .lnk paths."""
+    if roots is None:
+        roots = []
+        if sys.platform == "win32":
+            appdata = os.environ.get("APPDATA", "")
+            programdata = os.environ.get("PROGRAMDATA", "")
+            if appdata:
+                roots.append(Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+            if programdata:
+                roots.append(Path(programdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+
+    shortcuts: dict[str, Path] = {}
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            for lnk in root.rglob("*.lnk"):
+                stem_lower = lnk.stem.lower()
+                if any(skip in stem_lower for skip in _SKIP_LNK_WORDS):
+                    continue
+                key = _normalize_alias_key(lnk.stem)
+                if key and key not in shortcuts:
+                    shortcuts[key] = lnk
+        except OSError:
+            continue
+    return shortcuts
+
+
+# ---- Win32 ctypes helpers (only executed on Windows) ----
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+    class _RECT(ctypes.Structure):
+        _fields_ = [
+            ("left", wintypes.LONG),
+            ("top", wintypes.LONG),
+            ("right", wintypes.LONG),
+            ("bottom", wintypes.LONG),
+        ]
+
+    class _MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", _RECT),
+            ("rcWork", _RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    class _MOUSEINPUT(ctypes.Structure):
+        _fields_ = [
+            ("dx", wintypes.LONG),
+            ("dy", wintypes.LONG),
+            ("mouseData", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ULONG_PTR),
+        ]
+
+    class _KEYBDINPUT(ctypes.Structure):
+        _fields_ = [
+            ("wVk", wintypes.WORD),
+            ("wScan", wintypes.WORD),
+            ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ULONG_PTR),
+        ]
+
+    class _HARDWAREINPUT(ctypes.Structure):
+        _fields_ = [
+            ("uMsg", wintypes.DWORD),
+            ("wParamL", wintypes.WORD),
+            ("wParamH", wintypes.WORD),
+        ]
+
+    class _INPUT_UNION(ctypes.Union):
+        _fields_ = [
+            ("mi", _MOUSEINPUT),
+            ("ki", _KEYBDINPUT),
+            ("hi", _HARDWAREINPUT),
+        ]
+
+    class _INPUT(ctypes.Structure):
+        _fields_ = [
+            ("type", wintypes.DWORD),
+            ("union", _INPUT_UNION),
+        ]
+
+    _user32 = ctypes.windll.user32
+
+
+def win32_enumerate_monitors() -> list[MonitorRect]:
+    """Enumerate attached display monitors and return their work areas (rcWork)."""
+    if sys.platform != "win32":
+        return []
+
+    monitors: list[MonitorRect] = []
+    cb_type = ctypes.WINFUNCTYPE(
+        wintypes.BOOL,
+        wintypes.HMONITOR,
+        wintypes.HDC,
+        ctypes.POINTER(_RECT),
+        wintypes.LPARAM,
+    )
+
+    def _cb(hmon: int, _hdc: int, _lprect: Any, _lparam: int) -> bool:
+        info = _MONITORINFO()
+        info.cbSize = ctypes.sizeof(_MONITORINFO)
+        if _user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            r = info.rcWork
+            monitors.append(
+                MonitorRect(
+                    left=int(r.left),
+                    top=int(r.top),
+                    right=int(r.right),
+                    bottom=int(r.bottom),
+                    handle=int(hmon),
+                )
+            )
+        return True
+
+    _user32.EnumDisplayMonitors(None, None, cb_type(_cb), 0)
+    monitors.sort(key=lambda m: (m.left, m.top))
+    return monitors
+
+
+def win32_get_window_monitor(hwnd: int) -> MonitorRect | None:
+    """Return the work area of the monitor currently containing `hwnd`."""
+    if sys.platform != "win32" or not hwnd:
+        return None
+    hmon = _user32.MonitorFromWindow(hwnd, _MONITOR_DEFAULTTONEAREST)
+    if not hmon:
+        return None
+    info = _MONITORINFO()
+    info.cbSize = ctypes.sizeof(_MONITORINFO)
+    if not _user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+        return None
+    r = info.rcWork
+    return MonitorRect(
+        left=int(r.left),
+        top=int(r.top),
+        right=int(r.right),
+        bottom=int(r.bottom),
+        handle=int(hmon),
+    )
+
+
+def win32_apply_window_layout(
+    layout: str,
+    get_window_fn: Callable[[], WindowInfo] | None = None,
+    monitors_fn: Callable[[], list[MonitorRect]] | None = None,
+    window_monitor_fn: Callable[[int], MonitorRect | None] | None = None,
+    move_fn: Callable[[int, int, int, int, int], bool] | None = None,
+    show_fn: Callable[[int, int], bool] | None = None,
+) -> tuple[bool, str]:
+    """Apply maximize/minimize/snap_left/snap_right/move_other_monitor to the active window."""
+    win = (get_window_fn or get_foreground_window_info)()
+    hwnd = int(win.hwnd)
+    if hwnd <= 0:
+        return False, "No active window"
+
+    def _default_show(h: int, cmd: int) -> bool:
+        if sys.platform != "win32":
+            return False
+        return bool(_user32.ShowWindow(h, cmd))
+
+    def _default_move(h: int, x: int, y: int, w: int, height: int) -> bool:
+        if sys.platform != "win32":
+            return False
+        _user32.ShowWindow(h, _SW_RESTORE)
+        return bool(_user32.MoveWindow(h, int(x), int(y), int(w), int(height), True))
+
+    do_show = show_fn or _default_show
+    do_move = move_fn or _default_move
+
+    if layout == "maximize":
+        do_show(hwnd, _SW_MAXIMIZE)
+        return True, f"Maximized {win.title or win.process_name}"
+
+    if layout == "minimize":
+        do_show(hwnd, _SW_MINIMIZE)
+        return True, f"Minimized {win.title or win.process_name}"
+
+    if layout in {"snap_left", "snap_right"}:
+        mon = (window_monitor_fn or win32_get_window_monitor)(hwnd)
+        if mon is None:
+            mons = (monitors_fn or win32_enumerate_monitors)()
+            mon = mons[0] if mons else None
+        if mon is None:
+            return False, "Monitor work area unavailable"
+        half_w = mon.width // 2
+        if layout == "snap_left":
+            do_move(hwnd, mon.left, mon.top, half_w, mon.height)
+            return True, "Snapped window left"
+        do_move(hwnd, mon.left + half_w, mon.top, mon.width - half_w, mon.height)
+        return True, "Snapped window right"
+
+    if layout == "move_other_monitor":
+        mons = (monitors_fn or win32_enumerate_monitors)()
+        if len(mons) < 2:
+            return False, "Only 1 monitor detected"
+        cur_mon = (window_monitor_fn or win32_get_window_monitor)(hwnd)
+        cur_idx = 0
+        if cur_mon is not None:
+            for i, m in enumerate(mons):
+                if (cur_mon.handle and m.handle == cur_mon.handle) or (
+                    m.left == cur_mon.left and m.top == cur_mon.top
+                ):
+                    cur_idx = i
+                    break
+        target_mon = mons[(cur_idx + 1) % len(mons)]
+        margin_x = int(target_mon.width * 0.05)
+        margin_y = int(target_mon.height * 0.05)
+        do_move(
+            hwnd,
+            target_mon.left + margin_x,
+            target_mon.top + margin_y,
+            max(320, target_mon.width - 2 * margin_x),
+            max(240, target_mon.height - 2 * margin_y),
+        )
+        return True, "Moved window to other monitor"
+
+    return False, f"Unknown layout: {layout}"
+
+
+def win32_send_media_key(action: str) -> tuple[bool, str]:
+    """Send global Windows media/volume virtual key via SendInput."""
+    vk = _MEDIA_VK_MAP.get(action)
+    if vk is None:
+        return False, f"Unknown media action: {action}"
+    if sys.platform != "win32":
+        return False, "Win32 media keys require Windows"
+
+    taps = 3 if action in {"volume_up", "volume_down"} else 1
+    events: list[_INPUT] = []
+    for _ in range(taps):
+        events.append(
+            _INPUT(
+                type=_INPUT_KEYBOARD,
+                union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)),
+            )
+        )
+        events.append(
+            _INPUT(
+                type=_INPUT_KEYBOARD,
+                union=_INPUT_UNION(
+                    ki=_KEYBDINPUT(wVk=vk, wScan=0, dwFlags=_KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+                ),
+            )
+        )
+    arr = (_INPUT * len(events))(*events)
+    sent = _user32.SendInput(len(events), arr, ctypes.sizeof(_INPUT))
+    ok = int(sent) == len(events)
+    return ok, f"Media: {action.replace('_', ' ')}"
+
+
+def win32_launch_target(target_spec: str) -> tuple[bool, str]:
+    """Launch an executable, .lnk shortcut, or URI deep-link (process launch ONLY, zero input injection)."""
+    spec = target_spec.strip()
+    if not spec:
+        return False, "Empty launch target"
+
+    expanded = os.path.expandvars(os.path.expanduser(spec))
+
+    # URIs (https://, discord://, ms-settings:, steam://) or .lnk shortcuts -> os.startfile
+    if "://" in expanded or expanded.lower().endswith(".lnk"):
+        if sys.platform == "win32" and hasattr(os, "startfile"):
+            os.startfile(expanded)  # noqa: S606
+            return True, f"Opened {spec}"
+        return False, "os.startfile requires Windows"
+
+    # Existing executable or file path
+    path = Path(expanded)
+    if path.is_file():
+        if path.suffix.lower() in {".exe", ".bat", ".cmd"}:
+            subprocess.Popen([str(path)], cwd=str(path.parent))
+            return True, f"Launched {path.stem}"
+        if sys.platform == "win32" and hasattr(os, "startfile"):
+            os.startfile(str(path))  # noqa: S606
+            return True, f"Opened {path.name}"
+
+    # Executable on PATH (e.g., code, wt, notepad, chrome)
+    which_hit = shutil.which(expanded)
+    if which_hit:
+        subprocess.Popen([which_hit])
+        return True, f"Launched {expanded}"
+
+    # Fallback: Windows Shell App Paths (chrome, msedge, winword, etc.)
+    if sys.platform == "win32" and hasattr(os, "startfile"):
+        os.startfile(expanded)  # noqa: S606
+        return True, f"Launched {expanded}"
+
+    return False, f"Target not found: {spec}"
+
+
+def win32_post_close_window(hwnd: int) -> bool:
+    """Send polite WM_CLOSE message to a window handle."""
+    if sys.platform != "win32" or hwnd <= 0:
+        return False
+    return bool(_user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0))
+
+
+def _is_protected_close_window(win: WindowInfo) -> bool:
+    if win.pid == os.getpid():
+        return True
+    title_lower = (win.title or "").lower()
+    if "agy-voice-pilot" in title_lower or "antigravity voice chatbot" in title_lower:
+        return True
+    if win.process_stem in _PROTECTED_CLOSE_STEMS:
+        return True
+    if win.pid > 0:
+        try:
+            name = Path(psutil.Process(win.pid).name()).stem.lower()
+            if name in _PROTECTED_CLOSE_STEMS:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+class DesktopCommander:
+    """Voice-controlled Windows Desktop Commander with deterministic fast path + LLM fallback."""
+
+    def __init__(
+        self,
+        config: DesktopCommanderConfig,
+        post_process_config: PostProcessConfig | None = None,
+        start_menu_roots: list[Path] | None = None,
+        launch_fn: Callable[[str], tuple[bool, str]] | None = None,
+        focus_fn: Callable[[str], WindowInfo | None] | None = None,
+        layout_fn: Callable[[str], tuple[bool, str]] | None = None,
+        media_fn: Callable[[str], tuple[bool, str]] | None = None,
+        close_window_fn: Callable[[int], bool] | None = None,
+        get_window_fn: Callable[[], WindowInfo] | None = None,
+        llm_opener_fn: Callable[[Any, float], Any] | None = None,
+        on_countdown: Callable[[str, float, float], None] | None = None,
+    ) -> None:
+        self.config = config
+        self.post_process_config = post_process_config or PostProcessConfig()
+        self._start_menu_roots = start_menu_roots
+        self._launch_fn = launch_fn or win32_launch_target
+        self._focus_fn = focus_fn or self._default_focus_window
+        self._layout_fn = layout_fn or win32_apply_window_layout
+        self._media_fn = media_fn or win32_send_media_key
+        self._close_window_fn = close_window_fn or win32_post_close_window
+        self._get_window_fn = get_window_fn or get_foreground_window_info
+        self._llm_opener_fn = llm_opener_fn
+        self._on_countdown = on_countdown
+
+        self._lock = threading.RLock()
+        self._cancel_event = threading.Event()
+        self._countdown_active = False
+        self._start_menu_cache: dict[str, Path] = {}
+        self._apps_map: dict[str, str] = {}
+        self._links_map: dict[str, str] = {}
+        self._rebuild_indices()
+
+    def _rebuild_indices(self) -> None:
+        with self._lock:
+            self._apps_map = {
+                _normalize_alias_key(k): v.strip()
+                for k, v in self.config.apps.items()
+                if k and v and v.strip()
+            }
+            self._links_map = {
+                _normalize_alias_key(k): v.strip()
+                for k, v in self.config.links.items()
+                if k and v and v.strip()
+            }
+            if self.config.scan_start_menu:
+                self._start_menu_cache = scan_start_menu_shortcuts(self._start_menu_roots)
+            else:
+                self._start_menu_cache = {}
+
+    def update_config(self, config: DesktopCommanderConfig) -> None:
+        with self._lock:
+            self.config = config
+        self._rebuild_indices()
+
+    @property
+    def is_countdown_active(self) -> bool:
+        with self._lock:
+            return self._countdown_active
+
+    def cancel_pending(self) -> None:
+        """Cancel any active close_window countdown immediately (wired to Esc & E-Stop)."""
+        self._cancel_event.set()
+
+    def _default_focus_window(self, target: str) -> WindowInfo | None:
+        norm = _normalize_alias_key(target)
+        if not norm:
+            return None
+        stem_aliases: dict[str, tuple[str, ...]] = {
+            "vscode": ("code",),
+            "vs code": ("code",),
+            "visual studio code": ("code",),
+            "terminal": ("windowsterminal", "pwsh", "powershell", "cmd"),
+            "edge": ("msedge",),
+            "chrome": ("chrome",),
+            "discord": ("discord",),
+            "spotify": ("spotify",),
+            "valorant": ("valorant-win64-shipping", "valorant", "riotclientservices"),
+            "antigravity": ("antigravity",),
+        }
+        stems = stem_aliases.get(norm, (norm.replace(" ", ""),))
+        return focus_target_window(preferred_stems=stems)
+
+    def resolve_launch_target(self, raw_target: str) -> tuple[str, str] | None:
+        """Resolve a spoken target against config.links -> config.apps -> Start Menu .lnk cache."""
+        norm = _normalize_alias_key(raw_target)
+        if not norm:
+            return None
+
+        # Candidate extraction for patterns like "mudae trên discord" / "mudae on discord"
+        candidates: list[str] = [norm]
+        for sep in (" trên ", " trong ", " on ", " in "):
+            if sep in norm:
+                left, right = norm.split(sep, 1)
+                if left.strip():
+                    candidates.append(left.strip())
+                if right.strip():
+                    candidates.append(right.strip())
+
+        with self._lock:
+            links = dict(self._links_map)
+            apps = dict(self._apps_map)
+            shortcuts = dict(self._start_menu_cache)
+
+        # 1. Exact matches (priority: links -> apps -> Start Menu)
+        for cand in candidates:
+            if cand in links:
+                return cand, links[cand]
+        for cand in candidates:
+            if cand in apps:
+                return cand, apps[cand]
+        for cand in candidates:
+            if cand in shortcuts:
+                return cand, str(shortcuts[cand])
+
+        # 2. Substring / fuzzy matches (links -> apps -> Start Menu)
+        for source in (links, apps, shortcuts):
+            keys = list(source.keys())
+            for cand in candidates:
+                if len(cand) < 2:
+                    continue
+                for key in keys:
+                    if cand == key or (len(cand) >= 3 and (cand in key or key in cand)):
+                        val = source[key]
+                        return key, str(val)
+                close = difflib.get_close_matches(cand, keys, n=1, cutoff=0.75)
+                if close:
+                    best = close[0]
+                    return best, str(source[best])
+
+        # 3. Direct URL/deep-link passthrough
+        if "://" in raw_target:
+            return raw_target.strip(), raw_target.strip()
+
+        return None
+
+    def _has_known_alias(self, target: str) -> bool:
+        return self.resolve_launch_target(target) is not None
+
+    def _has_desktop_cue(self, text: str) -> bool:
+        norm = normalize_command_text(text)
+        if any(hint in norm for hint in _CODING_HINTS):
+            return False
+        padded = f" {norm} "
+        if any(cue in padded or cue in norm for cue in _DESKTOP_CUES):
+            return True
+        with self._lock:
+            all_keys = set(self._links_map) | set(self._apps_map)
+        for key in all_keys:
+            if len(key) >= 3 and f" {key} " in padded:
+                return True
+        return False
+
+    def parse_deterministic(self, transcript: str) -> list[DesktopAction] | None:
+        """Fast deterministic VI/EN parser (<20ms). Returns None for compound or non-command text."""
+        norm = normalize_command_text(transcript)
+        if not norm:
+            return None
+
+        # Compound multi-action requests (e.g., "mở Valorant rồi tắt tiếng nhạc") -> let LLM parse
+        padded = f" {norm} "
+        if any(marker in padded for marker in _COMPOUND_MARKERS):
+            return None
+
+        stripped = _strip_fillers(norm)
+        if not stripped:
+            return None
+
+        # 1. Exact window layout phrases
+        layout_target = _LAYOUT_PHRASES.get(stripped)
+        if layout_target is not None:
+            return [DesktopAction(action="window_layout", target=layout_target)]
+
+        # 2. Exact media / volume phrases
+        media_target = _MEDIA_PHRASES.get(stripped)
+        if media_target is not None:
+            return [DesktopAction(action="media_control", target=media_target)]
+
+        # 3. Exact close window phrases
+        if stripped in _CLOSE_PHRASES:
+            return [DesktopAction(action="close_window", target="")]
+
+        # 4. Focus window prefix
+        focus_match = _FOCUS_PREFIX_RE.match(stripped)
+        if focus_match:
+            target = _strip_fillers(focus_match.group(1).strip())
+            if target and len(target.split()) <= 4 and not any(h in target for h in _CODING_HINTS):
+                return [DesktopAction(action="focus_window", target=target)]
+
+        # 5. Launch app / game / link prefix
+        if stripped.startswith("mở rộng"):
+            return None
+        launch_match = _LAUNCH_PREFIX_RE.match(stripped)
+        if launch_match:
+            target = _strip_fillers(launch_match.group(1).strip())
+            if not target or len(target.split()) > 5:
+                return None
+            # Guard against coding sentences like "mở file config.py" unless target matches a known alias
+            if any(h in target for h in _CODING_HINTS) and not self._has_known_alias(target):
+                return None
+            if self._has_known_alias(target):
+                return [DesktopAction(action="launch_app", target=target)]
+
+        return None
+
+    def parse_with_local_llm(self, transcript: str) -> list[DesktopAction] | None:
+        """Fail-open Local LLM multi-intent parser using LM Studio OpenAI-compatible API."""
+        if not self.config.use_llm_intent_parser:
+            return None
+        if not self._has_desktop_cue(transcript):
+            return None
+
+        with self._lock:
+            known_apps = sorted(set(self._apps_map) | set(self._start_menu_cache))[:40]
+            known_links = sorted(self._links_map)[:30]
+
+        sys_prompt = (
+            "You are a strict Windows desktop command intent parser. "
+            "Return ONLY a valid JSON array — no prose, no markdown fences.\n"
+            "Allowed actions ONLY:\n"
+            '- {"action":"launch_app","target":"<app_or_link_name>"}\n'
+            '- {"action":"focus_window","target":"<app_name>"}\n'
+            '- {"action":"window_layout","target":"maximize|minimize|snap_left|snap_right|move_other_monitor"}\n'
+            '- {"action":"media_control","target":"volume_up|volume_down|volume_mute|play_pause|next_track|prev_track"}\n'
+            '- {"action":"close_window","target":""}\n'
+            'If the user is asking a coding/chat question (NOT desktop control), return [{"action":"chat"}].\n'
+            f"Known apps: {', '.join(known_apps)}\n"
+            f"Known links: {', '.join(known_links)}"
+        )
+
+        payload: dict[str, Any] = {
+            "model": self.post_process_config.model,
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": transcript.strip()},
+            ],
+            "temperature": 0.0,
+            "max_tokens": 180,
+            "stream": False,
+        }
+        if self.post_process_config.reasoning_effort:
+            payload["reasoning_effort"] = self.post_process_config.reasoning_effort
+
+        url = f"{self.post_process_config.base_url.rstrip('/')}/chat/completions"
+        req = urllib.request.Request(
+            url=url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        opener = self._llm_opener_fn or urllib.request.urlopen
+        timeout = max(0.2, float(self.config.llm_timeout_sec))
+
+        try:
+            with opener(req, timeout) as resp:
+                raw_bytes = resp.read()
+            parsed_resp = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+            content = str(parsed_resp["choices"][0]["message"]["content"] or "").strip()
+        except (TimeoutError, urllib.error.URLError, OSError, KeyError, IndexError, ValueError) as exc:
+            logger.debug("Desktop Commander LLM parser fail-open: %s", exc)
+            return None
+
+        cleaned = _THINK_BLOCK_RE.sub("", content).strip()
+        cleaned = _CODE_FENCE_RE.sub("", cleaned).strip()
+        try:
+            items = json.loads(cleaned)
+        except json.JSONDecodeError:
+            logger.debug("Desktop Commander LLM returned non-JSON: %r", cleaned[:120])
+            return None
+
+        if not isinstance(items, list) or not items or len(items) > 4:
+            return None
+
+        validated: list[DesktopAction] = []
+        for entry in items:
+            if not isinstance(entry, dict):
+                return None
+            act = str(entry.get("action") or "").strip().lower()
+            target = str(entry.get("target") or "").strip()
+            if act == "chat":
+                return None
+            if act not in ALLOWED_ACTIONS:
+                logger.warning("Rejected non-whitelisted desktop action from LLM: %r", act)
+                return None
+            if act == "window_layout" and target not in ALLOWED_LAYOUT_TARGETS:
+                return None
+            if act == "media_control" and target not in ALLOWED_MEDIA_TARGETS:
+                return None
+            if act in {"launch_app", "focus_window"} and not target:
+                return None
+            validated.append(DesktopAction(action=act, target=target))  # type: ignore[arg-type]
+
+        return validated or None
+
+    def _emit_countdown(self, preview: str, remaining: float, total: float) -> None:
+        if self._on_countdown is not None:
+            try:
+                self._on_countdown(preview, remaining, total)
+            except Exception:
+                pass
+
+    def _execute_close_window(self) -> tuple[bool, str, bool]:
+        win = self._get_window_fn()
+        if win.hwnd <= 0:
+            return False, "No active window to close", False
+        if _is_protected_close_window(win):
+            return False, f"Protected window blocked from close ({win.process_name or win.title})", False
+
+        countdown = max(0.0, float(self.config.close_window_countdown_sec))
+        self._cancel_event.clear()
+        if countdown > 0.0:
+            with self._lock:
+                self._countdown_active = True
+            label = f"Closing {win.title or win.process_name}"
+            try:
+                deadline = time.monotonic() + countdown
+                while True:
+                    if self._cancel_event.is_set():
+                        return False, "Cancelled close window", True
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._emit_countdown(label, remaining, countdown)
+                    if self._cancel_event.wait(timeout=min(0.05, remaining)):
+                        return False, "Cancelled close window", True
+            finally:
+                with self._lock:
+                    self._countdown_active = False
+                self._emit_countdown("", 0.0, countdown)
+
+        # Re-verify active window hasn't switched to a protected host
+        win = self._get_window_fn()
+        if win.hwnd <= 0 or _is_protected_close_window(win):
+            return False, "Close aborted (protected window)", False
+
+        ok = self._close_window_fn(win.hwnd)
+        return ok, (f"Closed {win.title or win.process_name}" if ok else "Failed to close window"), False
+
+    def execute_actions(self, actions: list[DesktopAction], used_llm: bool = False) -> DesktopCommandResult:
+        """Execute a validated sequence of whitelisted desktop actions."""
+        summaries: list[str] = []
+        executed: list[DesktopAction] = []
+        cancelled = False
+
+        for act in actions:
+            if act.action == "launch_app":
+                resolved = self.resolve_launch_target(act.target)
+                if resolved is None:
+                    summaries.append(f"App/link not found: {act.target}")
+                    continue
+                alias_name, target_spec = resolved
+                ok, msg = self._launch_fn(target_spec)
+                summaries.append(f"Opened {alias_name}" if ok else msg)
+                if ok:
+                    executed.append(act)
+
+            elif act.action == "focus_window":
+                focused = self._focus_fn(act.target)
+                if focused is not None:
+                    summaries.append(f"Focused {focused.title or focused.process_name}")
+                    executed.append(act)
+                else:
+                    summaries.append(f"Window not found: {act.target}")
+
+            elif act.action == "window_layout":
+                ok, msg = self._layout_fn(act.target)
+                summaries.append(msg)
+                if ok:
+                    executed.append(act)
+
+            elif act.action == "media_control":
+                ok, msg = self._media_fn(act.target)
+                summaries.append(msg)
+                if ok:
+                    executed.append(act)
+
+            elif act.action == "close_window":
+                ok, msg, was_cancelled = self._execute_close_window()
+                summaries.append(msg)
+                if was_cancelled:
+                    cancelled = True
+                    break
+                if ok:
+                    executed.append(act)
+
+        return DesktopCommandResult(
+            handled=True,
+            summary=" · ".join(summaries) if summaries else "Desktop command completed",
+            actions=executed,
+            used_llm=used_llm,
+            cancelled=cancelled,
+        )
+
+    def try_execute(self, transcript: str) -> DesktopCommandResult | None:
+        """Attempt deterministic match first, then optional Local LLM multi-intent parser."""
+        if not self.config.enabled:
+            return None
+        cleaned = transcript.strip()
+        if not cleaned:
+            return None
+
+        actions = self.parse_deterministic(cleaned)
+        used_llm = False
+        if actions is None:
+            actions = self.parse_with_local_llm(cleaned)
+            used_llm = actions is not None
+
+        if not actions:
+            return None
+
+        return self.execute_actions(actions, used_llm=used_llm)

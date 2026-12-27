@@ -13,6 +13,7 @@ build/
 # Machine-local overrides and runtime caches
 config.local.json
 .runtime/
+graphify-out/
 
 # Backups and generated media
 *.bak

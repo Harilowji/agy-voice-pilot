@@ -6,6 +6,18 @@
 
 ---
 
+## Có gì mới trong v0.3.0 — Ứng dụng Chatbot Giọng nói Desktop
+
+- **Desktop App gọn nhẹ (`--app`, không cần Node/Electron):** Backend FastAPI + Uvicorn + WebSockets chỉ bind `127.0.0.1:8765` (tự chọn cổng trống nếu bận), bảo vệ bằng token phiên ngẫu nhiên chống CSRF/truy cập chéo, tự mở cửa sổ frameless bằng Microsoft Edge/Chrome `--app` với giao diện Dark-Glass 100% offline.
+- **2 Chế độ Chat linh hoạt (đổi theo phiên hoặc từng tin nhắn):**
+  - **LM Studio Streaming:** Tự lấy danh sách model (`GET /v1/models`), stream token trực tiếp qua WebSocket và đọc nối tiếp từng câu hoàn chỉnh bằng `TTSEngine` khi bật Auto-Read.
+  - **Antigravity Bridge:** Đẩy prompt văn bản/giọng nói qua `SafeDispatcher` (giữ nguyên `SAFE_PASTE`/`AUTO_SEND`, whitelist, chặn game anti-cheat, đếm ngược `1.2s` hủy bằng `Esc`) và nhận lại phản hồi từ `reply.txt` ngay trong khung chat.
+- **Lịch sử chat SQLite (`chat_history.db`, chế độ WAL):** Lưu hoàn toàn trong `config.temp_dir` (hỗ trợ tạo/đổi tên/xóa/tìm kiếm phiên, xuất `.md`, xem bản gốc vs bản đã trau chuốt, nút Đọc/Sao chép/Gửi sang Antigravity cho từng tin nhắn).
+- **Voice Composer & Ngăn kéo Cài đặt / Live Logs:** Thanh sóng âm RMS ~25Hz, nút Mic bấm/giữ đồng bộ phím cứng `F9`, banner đếm ngược `AUTO_SEND`, nút đỏ **`STOP (F12)`** luôn hiển thị, trình chỉnh sửa `config.local.json` an toàn (atomic write) và xem trực tiếp `agy-voice-pilot.log`.
+- **Chế độ CLI:** `agy-voice-pilot` / `--app` (Desktop Chatbot), `--hud` (HUD nổi `tkinter` cổ điển), `--web-only` (chạy server không mở trình duyệt), `--mini-hud`, `--smoke-hud`, `--check-stt`.
+
+---
+
 ## Có gì mới trong v0.2.0
 
 - **TTS tách câu (Producer–Consumer) & bộ lọc code/traceback:** Tự loại bỏ Python traceback, gom các khối mã rào thành thông báo ngắn, thay URL thô thành `"đường dẫn"` và phát sớm câu đầu tiên (tái sử dụng `OutputStream` tránh tiếng lách cách, giữ nguyên ngắt tiếng `<20ms`).
@@ -66,7 +78,14 @@ Mặc định `config.example.json` dùng đường dẫn tương đối (`./.ru
 
 ### 4. Khởi chạy 1 chạm
 ```powershell
+# Mở ứng dụng Desktop Voice Chatbot (mặc định --app)
 .\scripts\start-voice-pilot.ps1
+
+# Hoặc dùng HUD nổi tkinter siêu gọn cổ điển
+.\scripts\start-voice-pilot.ps1 --hud
+
+# Chỉ chạy server cục bộ (không mở cửa sổ trình duyệt)
+.\scripts\start-voice-pilot.ps1 --web-only
 ```
 Dán nội dung file [prompts/antigravity_voice_rules.md](prompts/antigravity_voice_rules.md) vào phiên Antigravity để agent tuân thủ quy tắc CLI trước / GUI sau và tự ghi tóm tắt ngắn ra `<temp_dir>\reply.txt`.
 

@@ -11,6 +11,18 @@
 
 ---
 
+## What's New in v0.3.0 — Windows Desktop Voice Chatbot App
+
+- **Native-Feeling Desktop App (`--app`, zero Electron bloat):** Local-only FastAPI + Uvicorn + WebSockets backend (`127.0.0.1:8765`, auto-picking a free port if busy) secured with a per-session random auth/CSRF token, opening in frameless Microsoft Edge/Chrome `--app` mode with 100% offline Dark-Glass UI (no external CDNs).
+- **Dual Chat Engine (Switchable per Session / Message):**
+  - **LM Studio Streaming Mode:** Live model picker (`GET /v1/models`), SSE token streaming (`stream: true`), and progressive sentence-by-sentence TTS playback when Auto-Read is ON.
+  - **Antigravity Bridge Mode:** Dispatches text/voice prompts safely through `SafeDispatcher` (`SAFE_PASTE` / `AUTO_SEND`, whitelist, anti-cheat blocklist, `Esc`-cancellable 1.2s countdown) and streams `reply.txt` responses back into the chat thread.
+- **Persistent SQLite History (`chat_history.db`, WAL mode):** Stored cleanly inside `config.temp_dir` with full CRUD, search across titles & messages, raw-vs-polished transcript diff badge, per-message Speak/Copy/Re-dispatch actions, and clean `.md` export.
+- **Live Voice Composer, Settings & Logs Drawer:** Animated ~25Hz RMS waveform bar, click/hold Mic button synced with global `F9`, inline `1.2s` countdown banner, prominent red `STOP (F12)` Emergency Stop button, atomic `config.local.json` settings editor, and live `agy-voice-pilot.log` stream.
+- **CLI Modes:** `agy-voice-pilot` / `--app` (Desktop Chatbot), `--hud` (classic floating `tkinter` HUD), `--web-only` (server without launching browser), `--mini-hud` (Desktop App + floating HUD), `--smoke-hud`, `--check-stt`.
+
+---
+
 ## What's New in v0.2.0
 
 - **Sentence-Chunked TTS + Code/Traceback Sanitizer:** Strips Python tracebacks, collapses fenced code blocks into a short spoken notice, replaces raw URLs, and streams chunks via a Producer–Consumer prefetch pipeline (reusing `OutputStream` across identical sample rates while preserving `<20ms` immediate abort).
@@ -106,7 +118,14 @@ Every `-Enable` or `-Disable` automatically creates a timestamped backup (`mcp_c
 
 ### 5. Launch Voice Pilot (1-click)
 ```powershell
+# Desktop Voice Chatbot App (default — opens frameless Edge/Chrome --app window)
 .\scripts\start-voice-pilot.ps1
+
+# Classic lightweight floating tkinter HUD only
+.\scripts\start-voice-pilot.ps1 --hud
+
+# Local server only (no browser window — dev/testing)
+.\scripts\start-voice-pilot.ps1 --web-only
 ```
 Paste [prompts/antigravity_voice_rules.en.md](prompts/antigravity_voice_rules.en.md) (or [prompts/antigravity_voice_rules.md](prompts/antigravity_voice_rules.md) for Vietnamese) into your Antigravity session so the agent follows CLI-first safety and writes 1–2 sentence voice summaries to `<temp_dir>\reply.txt`.
 

@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>agy-voice-pilot — Antigravity Voice Chatbot</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell" id="appShell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar" id="sidebar" aria-label="Chat sessions and macros">
+      <div class="sidebar-header">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+              <line x1="12" y1="19" x2="12" y2="22" />
+            </svg>
+          </div>
+          <div>
+            <div class="brand-title">agy-voice-pilot</div>
+            <div class="brand-sub" id="versionTag">v0.3.0 · Local Desktop</div>
+          </div>
+        </div>
+        <button class="btn btn-primary btn-sm" id="newChatBtn" type="button" aria-label="Start new chat session">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+            <line x1="12" y1="5" x2="12" y2="19" />
+            <line x1="5" y1="12" x2="19" y2="12" />
+          </svg>
+          <span>New Chat</span>
+        </button>
+      </div>
+
+      <div class="search-box">
+        <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <circle cx="11" cy="11" r="8" />
+          <line x1="21" y1="21" x2="16.65" y2="16.65" />
+        </svg>
+        <input id="sessionSearch" type="search" placeholder="Search sessions..." aria-label="Search chat sessions" autocomplete="off" />
+      </div>
+
+      <div class="sidebar-section-label">Sessions</div>
+      <div class="session-list" id="sessionList" role="list"></div>
+
+      <div class="macros-panel">
+        <div class="sidebar-section-label">Prompt Macros</div>
+        <div class="macro-pills" id="macroPills"></div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="main-column">
+      <!-- Top Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn" id="toggleSidebarBtn" type="button" aria-label="Toggle sidebar">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="2" />
+              <line x1="9" y1="3" x2="9" y2="21" />
+            </svg>
+          </button>
+
+          <div class="status-pill" id="statusPill" role="status" aria-live="polite">
+            <span class="status-dot" id="statusDot"></span>
+            <span class="status-text" id="statusText">IDLE</span>
+          </div>
+
+          <div class="engine-chip" id="whisperChip" title="Local faster-whisper backend">
+            <span class="chip-label">Whisper</span>
+            <span class="chip-val" id="whisperBackend">standby</span>
+          </div>
+
+          <div class="engine-switch" role="group" aria-label="Chat Engine Mode">
+            <button class="seg-btn active" id="engineAgyBtn" type="button" data-engine="antigravity">Antigravity</button>
+            <button class="seg-btn" id="engineLmBtn" type="button" data-engine="lm_studio">LM Studio</button>
+          </div>
+
+          <div class="model-picker" id="modelPickerWrap">
+            <select id="modelSelect" aria-label="LM Studio Model"></select>
+            <button class="icon-btn icon-btn-sm" id="refreshModelsBtn" type="button" title="Refresh LM Studio models" aria-label="Refresh LM Studio models">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <polyline points="23 4 23 10 17 10" />
+                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+              </svg>
+            </button>
+          </div>
+
+          <button class="btn btn-ghost btn-xs" id="copyBridgeRulesBtn" type="button" title="Copy Antigravity Bridge Rules (reply.txt protocol)">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+            </svg>
+            <span id="copyBridgeRulesLabel">Copy Bridge Rules</span>
+          </button>
+        </div>
+
+        <div class="topbar-right">
+          <button class="toggle-pill" id="dispatchModeBtn" type="button" title="Toggle SAFE_PASTE / AUTO_SEND">
+            <span class="pill-dot"></span>
+            <span id="dispatchModeLabel">SAFE_PASTE</span>
+          </button>
+
+          <button class="toggle-pill" id="voiceGuardBtn" type="button" title="Toggle hands-free Voice Guard">
+            <span class="pill-dot"></span>
+            <span id="voiceGuardLabel">Guard: OFF</span>
+          </button>
+
+          <button class="toggle-pill active" id="autoReadBtn" type="button" title="Toggle Auto-Read TTS">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+            </svg>
+            <span id="autoReadLabel">Auto-TTS</span>
+          </button>
+
+          <button class="icon-btn" id="openDrawerBtn" type="button" title="Settings & Live Logs" aria-label="Open settings and live logs drawer">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+          </button>
+
+          <button class="icon-btn icon-btn-quit" id="quitServerBtn" type="button" title="Quit server &amp; free VRAM" aria-label="Quit server and free VRAM">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
+              <line x1="12" y1="2" x2="12" y2="12" />
+            </svg>
+          </button>
+
+          <button class="btn-estop" id="estopBtn" type="button" title="3-Layer OS Emergency Stop (F12)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
+              <polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2" />
+              <line x1="15" y1="9" x2="9" y2="15" />
+              <line x1="9" y1="9" x2="15" y2="15" />
+            </svg>
+            <span>STOP (F12)</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Detail sub-bar -->
+      <div class="detail-strip" id="detailStrip">
+        <span id="detailText">Connecting to local voice pilot...</span>
+        <span class="hotkey-hints" id="hotkeyHints">F9: Push-to-Talk · F12: Emergency Stop · Ctrl+Alt+R: Read Clipboard · Esc: Cancel</span>
+      </div>
+
+      <!-- Chat Stream -->
+      <main class="chat-stream" id="chatStream" aria-label="Conversation messages"></main>
+
+      <!-- Voice Composer Footer -->
+      <footer class="composer-wrap">
+        <!-- Inline 1.2s AUTO_SEND Countdown Banner -->
+        <div class="countdown-banner hidden" id="countdownBanner" role="alert">
+          <div class="countdown-top">
+            <span class="countdown-label" id="countdownText">AUTO_SEND in 1.2s...</span>
+            <button class="btn btn-ghost btn-xs" id="cancelCountdownBtn" type="button">Esc Cancel</button>
+          </div>
+          <div class="countdown-track">
+            <div class="countdown-fill" id="countdownFill"></div>
+          </div>
+        </div>
+
+        <div class="composer-card">
+          <canvas id="waveformCanvas" class="waveform-canvas" width="420" height="22" aria-hidden="true"></canvas>
+
+          <div class="composer-row">
+            <button class="mic-btn" id="micBtn" type="button" title="Hold or click to record (synced with F9)" aria-label="Record voice input">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                <line x1="12" y1="19" x2="12" y2="22" />
+              </svg>
+            </button>
+
+            <textarea
+              id="composerInput"
+              rows="1"
+              placeholder="Type a message or hold F9 to speak... (Enter to send, Shift+Enter for newline)"
+              aria-label="Message input"
+            ></textarea>
+
+            <button class="icon-btn" id="stopTtsBtn" type="button" title="Stop TTS playback" aria-label="Stop speech output">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <rect x="6" y="6" width="12" height="12" rx="2" />
+              </svg>
+            </button>
+
+            <button class="btn btn-primary send-btn" id="sendBtn" type="button" aria-label="Send message">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                <line x1="22" y1="2" x2="11" y2="13" />
+                <polygon points="22 2 15 22 11 13 2 9 22 2" />
+              </svg>
+              <span>Send</span>
+            </button>
+          </div>
+        </div>
+      </footer>
+    </div>
+  </div>
+
+  <!-- Slide-over Drawer (Settings + Live Logs) -->
+  <div class="drawer-backdrop hidden" id="drawerBackdrop" aria-hidden="true"></div>
+  <aside class="drawer hidden" id="sideDrawer" role="dialog" aria-modal="true" aria-label="Settings and live logs">
+    <div class="drawer-header">
+      <div class="drawer-tabs" role="tablist">
+        <button class="drawer-tab active" id="tabSettingsBtn" type="button" role="tab" aria-selected="true" data-tab="settings">Settings</button>
+        <button class="drawer-tab" id="tabLogsBtn" type="button" role="tab" aria-selected="false" data-tab="logs">Live Logs</button>
+      </div>
+      <button class="icon-btn" id="closeDrawerBtn" type="button" aria-label="Close drawer">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18" />
+          <line x1="6" y1="6" x2="18" y2="18" />
+        </svg>
+      </button>
+    </div>
+
+    <div class="drawer-body">
+      <!-- Settings Tab -->
+      <form id="settingsForm" class="drawer-pane">
+        <div class="form-group-title">General &amp; Dispatch</div>
+        <div class="form-grid">
+          <label class="field">
+            <span>Language</span>
+            <select id="cfgLanguage">
+              <option value="vi">Vietnamese (vi)</option>
+              <option value="en">English (en)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Dispatch Mode</span>
+            <select id="cfgDispatchMode">
+              <option value="SAFE_PASTE">SAFE_PASTE</option>
+              <option value="AUTO_SEND">AUTO_SEND</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="field">
+          <span>Microphone Input</span>
+          <div class="input-with-btn">
+            <select id="cfgInputDevice" aria-label="Microphone Input Device">
+              <option value="">System Default</option>
+            </select>
+            <button class="icon-btn icon-btn-sm" id="refreshAudioDevicesBtn" type="button" title="Refresh microphone list" aria-label="Refresh microphone list">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <polyline points="23 4 23 10 17 10" />
+                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+              </svg>
+            </button>
+          </div>
+        </label>
+
+        <div class="form-group-title">Antigravity Execution</div>
+        <div class="form-grid">
+          <label class="field">
+            <span>Execution Mode</span>
+            <select id="cfgAntigravityMode">
+              <option value="cli">Direct CLI (agy -p)</option>
+              <option value="window_bridge">Window Bridge (Auto-Focus)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Workspace Folder</span>
+            <input type="text" id="cfgWorkspaceDir" placeholder="(current project dir)" />
+          </label>
+        </div>
+
+        <div class="form-group-title">Local LLM / Post-Processor</div>
+        <label class="checkbox-field">
+          <input type="checkbox" id="cfgPostEnabled" />
+          <span>Enable Local LLM transcript polishing</span>
+        </label>
+        <label class="field">
+          <span>LM Studio Base URL</span>
+          <input type="text" id="cfgBaseUrl" placeholder="http://localhost:1234/v1" />
+        </label>
+        <div class="form-grid">
+          <label class="field">
+            <span>Model ID</span>
+            <input type="text" id="cfgModel" />
+          </label>
+          <label class="field">
+            <span>Post-Process Mode</span>
+            <select id="cfgPostMode">
+              <option value="clean">clean</option>
+              <option value="polish">polish</option>
+            </select>
+          </label>
+        </div>
+        <div class="form-grid">
+          <label class="field">
+            <span>Timeout (sec)</span>
+            <input type="number" step="0.1" min="0.2" max="15" id="cfgTimeout" />
+          </label>
+          <label class="field">
+            <span>Reasoning Effort</span>
+            <input type="text" id="cfgReasoningEffort" placeholder="none" />
+          </label>
+        </div>
+        <label class="field">
+          <span>Domain Glossary (comma-separated)</span>
+          <input type="text" id="cfgGlossary" placeholder="Antigravity, pytest, ruff, uv, LM Studio" />
+        </label>
+
+        <div class="form-group-title">TTS Voice &amp; Hotkeys</div>
+        <div class="form-grid">
+          <label class="field">
+            <span>Vietnamese Voice</span>
+            <select id="cfgVoiceVi">
+              <option value="vi-VN-HoaiMyNeural">vi-VN-HoaiMyNeural (Female)</option>
+              <option value="vi-VN-NamMinhNeural">vi-VN-NamMinhNeural (Male)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>TTS Rate</span>
+            <input type="text" id="cfgTtsRate" placeholder="+5%" />
+          </label>
+        </div>
+        <div class="form-grid-3">
+          <label class="field">
+            <span>Push-to-Talk</span>
+            <input type="text" id="cfgHkPtt" />
+          </label>
+          <label class="field">
+            <span>Emergency Stop</span>
+            <input type="text" id="cfgHkStop" />
+          </label>
+          <label class="field">
+            <span>Read Clipboard</span>
+            <input type="text" id="cfgHkClip" />
+          </label>
+        </div>
+
+        <div class="form-group-title">Voice Macros (trigger = prompt per line)</div>
+        <label class="field">
+          <textarea id="cfgMacros" rows="4" placeholder="review diff = Review git diff for bugs"></textarea>
+        </label>
+
+        <div class="form-group-title">Desktop Shortcuts &amp; Links (Desktop Commander)</div>
+        <label class="checkbox-field">
+          <input type="checkbox" id="cfgDesktopEnabled" />
+          <span>Enable voice Desktop Commander</span>
+        </label>
+        <label class="checkbox-field">
+          <input type="checkbox" id="cfgDesktopLlm" />
+          <span>Enable Local LLM natural-language intent parser</span>
+        </label>
+        <label class="field">
+          <span>App / Game Aliases (alias = .exe, .lnk, or command per line)</span>
+          <textarea id="cfgDesktopApps" rows="4" placeholder="chrome = chrome&#10;vscode = code&#10;valorant = C:\Riot Games\Riot Client\RiotClientServices.exe"></textarea>
+        </label>
+        <label class="field">
+          <span>Named Links &amp; Deep-Links (alias = https:// or discord:// per line)</span>
+          <textarea id="cfgDesktopLinks" rows="4" placeholder="youtube = https://youtube.com&#10;github = https://github.com&#10;mudae = discord://discord.com/channels/SERVER_ID/CHANNEL_ID"></textarea>
+        </label>
+
+        <div class="drawer-footer">
+          <button class="btn btn-ghost btn-sm" type="button" id="drawerQuitBtn" title="Quit server &amp; free VRAM">Quit Server</button>
+          <button class="btn btn-primary" type="submit" id="saveConfigBtn">Save to config.local.json</button>
+        </div>
+      </form>
+
+      <!-- Live Logs Tab -->
+      <div id="logsPane" class="drawer-pane hidden">
+        <div class="logs-toolbar">
+          <select id="logLevelFilter" aria-label="Filter log level">
+            <option value="ALL">All Levels</option>
+            <option value="INFO">INFO</option>
+            <option value="WARNING">WARNING</option>
+            <option value="ERROR">ERROR</option>
+          </select>
+          <input id="logSearchInput" type="search" placeholder="Filter logs..." aria-label="Filter logs" />
+          <button class="btn btn-ghost btn-xs" id="clearLogsBtn" type="button">Clear</button>
+        </div>
+        <pre class="log-viewer" id="logViewer" aria-live="off"></pre>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Toast feedback -->
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

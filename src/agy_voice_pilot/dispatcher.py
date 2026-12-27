@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import sys
 import threading
 import time
@@ -25,6 +26,8 @@ _CF_UNICODETEXT = 13
 _GMEM_MOVEABLE = 0x0002
 _INPUT_KEYBOARD = 1
 _KEYEVENTF_KEYUP = 0x0002
+_SW_SHOW = 5
+_SW_RESTORE = 9
 _VK_CONTROL = 0x11
 _VK_RETURN = 0x0D
 _VK_C = 0x43
@@ -161,6 +164,103 @@ def get_foreground_window_info() -> WindowInfo:
             proc_name = ""
 
     return WindowInfo(pid=pid, process_name=proc_name, title=title, hwnd=hwnd)
+
+
+def _enum_visible_windows() -> list[WindowInfo]:
+    """Enumerate visible top-level Windows desktop windows with titles and process names."""
+    if sys.platform != "win32":
+        return []
+
+    windows: list[WindowInfo] = []
+    enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _callback(hwnd: int, _lparam: int) -> bool:
+        if not _user32.IsWindowVisible(hwnd):
+            return True
+        length = int(_user32.GetWindowTextLengthW(hwnd))
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        _user32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value.strip()
+        if not title:
+            return True
+
+        pid_val = wintypes.DWORD(0)
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+        pid = int(pid_val.value)
+        proc_name = ""
+        if pid > 0:
+            try:
+                proc_name = psutil.Process(pid).name()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                proc_name = ""
+        windows.append(WindowInfo(pid=pid, process_name=proc_name, title=title, hwnd=int(hwnd)))
+        return True
+
+    _user32.EnumWindows(enum_proc_type(_callback), 0)
+    return windows
+
+
+def _activate_hwnd(hwnd: int) -> bool:
+    """Restore (if minimized) and bring a Windows HWND to foreground."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        if _user32.IsIconic(hwnd):
+            _user32.ShowWindow(hwnd, _SW_RESTORE)
+        else:
+            _user32.ShowWindow(hwnd, _SW_SHOW)
+        _user32.BringWindowToTop(hwnd)
+        return bool(_user32.SetForegroundWindow(hwnd))
+    except Exception:
+        logger.debug("Failed to activate HWND %s", hwnd, exc_info=True)
+        return False
+
+
+def focus_target_window(
+    preferred_stems: tuple[str, ...] = ("antigravity", "code", "windowsterminal"),
+    exclude_title_substrings: tuple[str, ...] = ("agy-voice-pilot", "antigravity voice chatbot"),
+    enum_windows_fn: Callable[[], list[WindowInfo]] | None = None,
+    activate_hwnd_fn: Callable[[int], bool] | None = None,
+) -> WindowInfo | None:
+    """Focus the best matching Antigravity / IDE / Terminal window, excluding the voice pilot UI."""
+    enumerator = enum_windows_fn or _enum_visible_windows
+    activator = activate_hwnd_fn or _activate_hwnd
+
+    my_pid = os.getpid()
+    excluded = tuple(s.strip().lower() for s in exclude_title_substrings if s and s.strip())
+    browser_stems = {"msedge", "chrome", "firefox", "brave", "opera", "chromium"}
+    self_ui_stems = browser_stems | {"python", "pythonw"}
+
+    candidates: list[WindowInfo] = []
+    for win in enumerator():
+        if win.pid == my_pid:
+            continue
+        title_lower = (win.title or "").lower()
+        if "antigravity voice chatbot" in title_lower:
+            continue
+        if win.process_stem in self_ui_stems and any(ex in title_lower for ex in excluded):
+            continue
+        candidates.append(win)
+
+    normalized_stems = tuple(_normalize_match_entry(s) for s in preferred_stems if s and s.strip())
+
+    # 1. Exact process_stem priority match
+    for target_stem in normalized_stems:
+        for win in candidates:
+            if win.process_stem == target_stem:
+                activator(win.hwnd)
+                return win
+
+    # 2. Fallback: non-browser window whose title contains "antigravity"
+    if "antigravity" in normalized_stems:
+        for win in candidates:
+            if win.process_stem not in browser_stems and "antigravity" in (win.title or "").lower():
+                activator(win.hwnd)
+                return win
+
+    return None
 
 
 def get_clipboard_text() -> str:
