@@ -83,6 +83,7 @@
   const $ = (id) => document.getElementById(id);
   const el = {
     appShell: $("appShell"),
+    sidebarBackdrop: $("sidebarBackdrop"),
     versionTag: $("versionTag"),
     newChatBtn: $("newChatBtn"),
     sessionSearch: $("sessionSearch"),
@@ -297,10 +298,8 @@
         : `${Math.max(0, Math.round(state.callFps || 0))} FPS`;
     const wsPart = state.wsConnected ? "WS OK" : "WS Reconnecting";
     const latest = state.turnMetrics.length ? state.turnMetrics[state.turnMetrics.length - 1] : null;
-    const latPart =
-      latest && latest.total_turn_ms
-        ? ` · ${Math.round(latest.total_turn_ms)}ms`
-        : "";
+    const rawMs = latest && typeof latest.total_turn_ms === "number" ? latest.total_turn_ms : 0;
+    const latPart = rawMs >= 1 ? ` · ${Math.round(rawMs)}ms` : rawMs > 0 ? " · <1ms" : "";
     el.callHudPill.setAttribute("data-ws", state.wsConnected ? "online" : "offline");
     el.callHudText.textContent = `${styleLabel} · ${fpsPart} · ${wsPart}${latPart}`;
   }
@@ -719,7 +718,12 @@
     el.statusPill.setAttribute("data-status", status);
     if (el.callView) el.callView.setAttribute("data-status", status);
     if (callStage) callStage.setStatus(status);
-    if (detail) el.detailText.textContent = detail;
+    if (detail) {
+      el.detailText.textContent = String(detail).replace(
+        "unloaded/unloaded",
+        "Whisper standby"
+      );
+    }
     state.recording = status === "LISTENING";
     el.micBtn.classList.toggle("recording", state.recording);
     if (el.dockMicBtn) el.dockMicBtn.classList.toggle("recording", state.recording);
@@ -1022,6 +1026,7 @@
         selectSession(sess.id);
         if (window.innerWidth <= 880) {
           el.appShell.classList.add("sidebar-collapsed");
+          syncCompactSidebarState(false);
         }
       });
       el.sessionList.appendChild(item);
@@ -1874,7 +1879,9 @@
 
   function autoResizeComposer() {
     el.composerInput.style.height = "auto";
-    el.composerInput.style.height = Math.min(160, el.composerInput.scrollHeight) + "px";
+    const nextH = Math.min(160, el.composerInput.scrollHeight);
+    el.composerInput.style.height = nextH + "px";
+    el.composerInput.style.overflowY = el.composerInput.scrollHeight > 160 ? "auto" : "hidden";
   }
 
   // ---- Drawer (Settings + Logs) ----
@@ -2740,8 +2747,48 @@
 
   // ---- Event Wiring ----
 
+  function syncCompactSidebarState(forceCollapseOnCompact = false) {
+    if (!el.appShell) return;
+    const isCompact = window.innerWidth <= 880;
+    if (isCompact && forceCollapseOnCompact) {
+      el.appShell.classList.add("sidebar-collapsed");
+    }
+    if (el.sidebarBackdrop) {
+      const showBackdrop = isCompact && !el.appShell.classList.contains("sidebar-collapsed");
+      el.sidebarBackdrop.classList.toggle("hidden", !showBackdrop);
+    }
+  }
+
+  const compactMediaQuery =
+    typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 880px)") : null;
+  const onCompactMediaChange = (ev) => {
+    if (!el.appShell) return;
+    if (ev.matches) {
+      el.appShell.classList.add("sidebar-collapsed");
+    } else {
+      el.appShell.classList.remove("sidebar-collapsed");
+    }
+    syncCompactSidebarState(false);
+  };
+  if (compactMediaQuery) {
+    if (typeof compactMediaQuery.addEventListener === "function") {
+      compactMediaQuery.addEventListener("change", onCompactMediaChange);
+    } else if (typeof compactMediaQuery.addListener === "function") {
+      compactMediaQuery.addListener(onCompactMediaChange);
+    }
+  }
+
   el.newChatBtn.addEventListener("click", createSession);
-  el.toggleSidebarBtn.addEventListener("click", () => el.appShell.classList.toggle("sidebar-collapsed"));
+  el.toggleSidebarBtn.addEventListener("click", () => {
+    el.appShell.classList.toggle("sidebar-collapsed");
+    syncCompactSidebarState(false);
+  });
+  if (el.sidebarBackdrop) {
+    el.sidebarBackdrop.addEventListener("click", () => {
+      el.appShell.classList.add("sidebar-collapsed");
+      syncCompactSidebarState(false);
+    });
+  }
 
   let searchTimer = null;
   el.sessionSearch.addEventListener("input", () => {
@@ -3418,6 +3465,9 @@
     if (callStage && typeof callStage.destroy === "function") {
       callStage.destroy();
     }
+    if (compactMediaQuery && typeof compactMediaQuery.removeEventListener === "function") {
+      compactMediaQuery.removeEventListener("change", onCompactMediaChange);
+    }
   }
   window.addEventListener("pagehide", cleanupAllResources);
   window.addEventListener("beforeunload", cleanupAllResources);
@@ -3426,9 +3476,7 @@
 
   async function init() {
     drawWaveform();
-    if (window.innerWidth <= 880 && el.appShell) {
-      el.appShell.classList.add("sidebar-collapsed");
-    }
+    syncCompactSidebarState(true);
     if (!TOKEN) {
       applyStatus("BLOCKED", "Missing session token (?token=...) in URL");
       return;

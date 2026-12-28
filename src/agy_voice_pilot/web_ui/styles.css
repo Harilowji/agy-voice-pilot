@@ -1,6 +1,7 @@
 /* agy-voice-pilot v0.3.0 — Offline Dark-Glass Desktop UI */
 
 :root {
+  color-scheme: dark;
   --bg-canvas: #0d1117;
   --bg-elevated: #161b22;
   --bg-glass: rgba(22, 27, 34, 0.84);
@@ -679,6 +680,7 @@ textarea:focus-visible {
   font-family: var(--font-mono);
   color: #e9d5ff;
   font-weight: 700;
+  margin-right: 6px;
 }
 
 .msg-card {
@@ -1001,7 +1003,7 @@ textarea:focus-visible {
   border: 1px solid transparent;
   background: transparent;
   line-height: 1.45;
-  overflow-y: auto;
+  overflow-y: hidden;
 }
 
 #composerInput:focus {
@@ -1131,7 +1133,8 @@ textarea:focus-visible {
   gap: 6px;
 }
 
-.input-with-btn select {
+.input-with-btn select,
+.input-with-btn input {
   flex: 1;
   min-width: 0;
 }
@@ -1199,10 +1202,10 @@ textarea:focus-visible {
   flex-direction: column;
   align-items: center;
   justify-content: space-between;
-  padding: 16px 24px 24px;
+  padding: 10px 18px 14px;
   overflow-x: hidden;
   overflow-y: auto;
-  gap: 14px;
+  gap: 8px;
 }
 
 .call-ambient-glow {
@@ -1253,22 +1256,22 @@ textarea:focus-visible {
   position: relative;
   z-index: 2;
   flex: 1;
-  min-height: 220px;
+  min-height: 150px;
   width: 100%;
   display: grid;
   place-items: center;
 }
 
 .call-avatar-canvas {
-  width: min(360px, 44vh, 80vw);
-  height: min(360px, 44vh, 80vw);
+  width: min(296px, 34vh, 72vw);
+  height: min(296px, 34vh, 72vw);
   display: block;
 }
 
 .pngtuber-stage {
   position: relative;
-  width: min(340px, 42vh, 78vw);
-  height: min(340px, 42vh, 78vw);
+  width: min(276px, 32vh, 70vw);
+  height: min(276px, 32vh, 70vw);
   display: grid;
   place-items: center;
 }
@@ -1307,7 +1310,7 @@ textarea:focus-visible {
   z-index: 2;
   width: 100%;
   max-width: 780px;
-  padding: 12px 18px;
+  padding: 9px 14px;
   border-radius: var(--radius-lg);
   background: var(--bg-glass);
   backdrop-filter: blur(14px);
@@ -1315,7 +1318,7 @@ textarea:focus-visible {
   text-align: center;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
 }
 
 .call-countdown {
@@ -1351,11 +1354,12 @@ textarea:focus-visible {
 .call-dock {
   position: relative;
   z-index: 2;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 14px;
-  padding: 10px 18px;
+  gap: 12px;
+  padding: 8px 16px;
   border-radius: 999px;
   background: var(--bg-glass);
   backdrop-filter: blur(16px);
@@ -1363,8 +1367,8 @@ textarea:focus-visible {
 }
 
 .dock-btn {
-  width: 48px;
-  height: 48px;
+  width: 44px;
+  height: 44px;
   border-radius: 50%;
   border: 1px solid var(--border-subtle);
   background: var(--bg-input);
@@ -1381,8 +1385,8 @@ textarea:focus-visible {
 }
 
 .dock-mic {
-  width: 56px;
-  height: 56px;
+  width: 52px;
+  height: 52px;
   background: linear-gradient(135deg, var(--accent-deep), var(--accent));
   border-color: rgba(216, 180, 254, 0.4);
   color: #fff;
@@ -1724,6 +1728,20 @@ textarea:focus-visible {
   gap: 8px;
   padding-bottom: 10px;
   border-bottom: 1px solid var(--border-subtle);
+}
+
+.memory-add-box input[type="text"],
+.memory-add-box select {
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.memory-add-box input[type="text"]::placeholder {
+  color: var(--text-muted);
 }
 
 .memory-list {
@@ -2133,6 +2151,13 @@ textarea:focus-visible {
   gap: 8px;
 }
 
+.sidebar-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.48);
+  z-index: 36;
+}
+
 @media (max-width: 1120px) {
   .hotkey-hints {
     display: none;
@@ -2174,42 +2199,53 @@ textarea:focus-visible {
   }
 
   .call-view {
-    padding: 10px 12px 14px;
-    gap: 10px;
+    padding: 8px 12px 10px;
+    gap: 6px;
   }
 
   .call-stage-wrap {
-    min-height: 170px;
+    min-height: 120px;
   }
 
   .call-avatar-canvas {
-    width: min(280px, 36vh, 72vw);
-    height: min(280px, 36vh, 72vw);
+    width: min(200px, 27vh, 56vw);
+    height: min(200px, 27vh, 56vw);
   }
 
   .pngtuber-stage {
-    width: min(260px, 34vh, 70vw);
-    height: min(260px, 34vh, 70vw);
+    width: min(190px, 26vh, 54vw);
+    height: min(190px, 26vh, 54vw);
+  }
+
+  .call-subtitles {
+    padding: 7px 12px;
+    gap: 3px;
+  }
+
+  .subtitle-assistant {
+    font-size: 13.5px;
+    line-height: 1.38;
+    max-height: 3em;
   }
 
   .call-dock {
     gap: 10px;
-    padding: 8px 14px;
+    padding: 6px 14px;
   }
 
   .dock-btn {
-    width: 42px;
-    height: 42px;
+    width: 40px;
+    height: 40px;
   }
 
   .dock-mic {
-    width: 48px;
-    height: 48px;
+    width: 46px;
+    height: 46px;
   }
 
   .dock-estop {
-    width: 46px;
-    height: 46px;
+    width: 44px;
+    height: 44px;
   }
 
   .empty-shortcuts {
@@ -2217,19 +2253,19 @@ textarea:focus-visible {
   }
 }
 
-@media (max-height: 680px) {
+@media (max-height: 700px) {
   .call-stage-wrap {
-    min-height: 160px;
+    min-height: 120px;
   }
 
   .call-avatar-canvas,
   .pngtuber-stage {
-    width: min(250px, 35vh, 66vw);
-    height: min(250px, 35vh, 66vw);
+    width: min(196px, 27vh, 56vw);
+    height: min(196px, 27vh, 56vw);
   }
 
   .call-subtitles {
-    padding: 8px 14px;
+    padding: 7px 12px;
   }
 }
 

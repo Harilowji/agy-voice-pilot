@@ -1,13 +1,15 @@
 <!DOCTYPE html>
-<html lang="vi">
+<html lang="vi" translate="no" class="notranslate">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="google" content="notranslate" />
   <title>agy-voice-pilot — Antigravity Voice Chatbot</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <div class="app-shell" id="appShell">
+    <div class="sidebar-backdrop hidden" id="sidebarBackdrop" aria-hidden="true"></div>
     <!-- Left Sidebar -->
     <aside class="sidebar" id="sidebar" aria-label="Chat sessions and macros">
       <div class="sidebar-header">
@@ -337,7 +339,7 @@
             <textarea
               id="composerInput"
               rows="1"
-              placeholder="Type a message or hold F9 to speak... (Enter to send, Shift+Enter for newline)"
+              placeholder="Message or hold F9 to speak... (Enter to send)"
               aria-label="Message input"
             ></textarea>
 
