@@ -32,6 +32,7 @@ class MemoryStore:
             timeout=10.0,
         )
         self._conn.row_factory = sqlite3.Row
+        self._closed = False
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -39,6 +40,8 @@ class MemoryStore:
             cur = self._conn.cursor()
             cur.execute("PRAGMA journal_mode=WAL;")
             cur.execute("PRAGMA synchronous=NORMAL;")
+            cur.execute("PRAGMA busy_timeout=10000;")
+            cur.execute("PRAGMA temp_store=MEMORY;")
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS memories (
@@ -61,10 +64,20 @@ class MemoryStore:
 
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             try:
                 self._conn.close()
             except Exception:
                 pass
+
+    def __enter__(self) -> MemoryStore:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        del args
+        self.close()
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -196,6 +209,23 @@ class MemoryStore:
             cur = self._conn.execute("DELETE FROM memories WHERE id = ?", (int(memory_id),))
             self._conn.commit()
             return cur.rowcount > 0
+
+    def clear_memories(self) -> int:
+        """Delete all companion memory entries and return the number of rows removed."""
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM memories")
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def export_memories_payload(self) -> dict[str, Any]:
+        """Export all saved memories as a portable versioned JSON backup structure."""
+        items = self.list_memories(limit=500)
+        return {
+            "schema": "agy-voice-pilot.memories.v1",
+            "exported_at": _utc_now_iso(),
+            "count": len(items),
+            "memories": items,
+        }
 
     def select_relevant_memories(
         self,

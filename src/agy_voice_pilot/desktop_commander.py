@@ -1286,13 +1286,29 @@ def win32_send_media_key(action: str) -> tuple[bool, str]:
     return ok, f"Media: {action.replace('_', ' ')}"
 
 
+_BLOCKED_URI_SCHEMES: frozenset[str] = frozenset(
+    {"javascript", "vbscript", "data", "file", "ms-msdt", "search-ms", "ms-officecmd"}
+)
+
+
 def win32_launch_target(target_spec: str) -> tuple[bool, str]:
     """Launch an executable, .lnk shortcut, or URI deep-link (process launch ONLY, zero input injection)."""
     spec = target_spec.strip()
     if not spec:
         return False, "Empty launch target"
+    if any(ch in spec for ch in ("\x00", "\r", "\n")):
+        return False, "Rejected invalid control characters in launch target"
 
     expanded = os.path.expandvars(os.path.expanduser(spec))
+    if expanded.startswith("\\\\") or expanded.startswith("//"):
+        return False, "Blocked remote UNC launch target"
+
+    # Reject dangerous URI schemes before delegating to os.startfile
+    scheme_match = re.match(r"^([A-Za-z][A-Za-z0-9+.\-]*):", expanded)
+    if scheme_match and len(scheme_match.group(1)) > 1:
+        scheme = scheme_match.group(1).lower()
+        if scheme in _BLOCKED_URI_SCHEMES:
+            return False, f"Blocked unsafe URI scheme: {scheme}"
 
     # URIs (https://, discord://, ms-settings:, steam://) or .lnk shortcuts -> os.startfile
     if "://" in expanded or expanded.lower().endswith(".lnk"):

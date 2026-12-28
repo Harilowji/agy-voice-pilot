@@ -748,7 +748,8 @@ def _run_desktop_chatbot_app(
     preferred_port = port_override or config.ui.port
     port = pick_available_port(host=host, preferred_port=preferred_port)
 
-    db_path = config.paths.temp_dir / "chat_history.db"
+    env_db_path = os.environ.get("AGY_VOICE_DB_PATH", "").strip()
+    db_path = Path(env_db_path).resolve() if env_db_path else (config.paths.temp_dir / "chat_history.db")
     store = ChatStore(db_path)
     pilot = VoicePilotApp(config=config, use_hud=show_mini_hud)
     antigravity_runner = AntigravityCliRunner()
@@ -774,10 +775,12 @@ def _run_desktop_chatbot_app(
         remove_runtime_instance(config.paths.temp_dir, expected_pid=os.getpid())
         pilot.stop_background_services()
 
+    env_auth_token = os.environ.get("AGY_VOICE_AUTH_TOKEN", "").strip() or None
     controller = VoiceChatbotController(
         pilot_app=pilot,
         chat_store=store,
         config_local_path=config_local_path or (config.project_root / "config.local.json"),
+        auth_token=env_auth_token,
         antigravity_runner=antigravity_runner,
         focus_window_fn=focus_target_window,
         on_shutdown_requested=_handle_shutdown_request,
@@ -872,7 +875,13 @@ def main(argv: list[str] | None = None) -> int:
     ensure_utf8_stdio()
     args = build_arg_parser().parse_args(argv)
 
-    config = load_config(local_path=args.config_local)
+    env_config_local = os.environ.get("AGY_VOICE_CONFIG_LOCAL", "").strip()
+    effective_config_local = (
+        args.config_local
+        if args.config_local is not None
+        else (Path(env_config_local) if env_config_local else None)
+    )
+    config = load_config(local_path=effective_config_local)
     setup_logging(config.paths.temp_dir, verbose=args.verbose)
     if args.mode:
         config.dispatcher.default_mode = args.mode
@@ -920,7 +929,7 @@ def main(argv: list[str] | None = None) -> int:
         show_mini_hud = bool(args.mini_hud or config.ui.show_mini_hud) and not args.no_hud
         return _run_desktop_chatbot_app(
             config=config,
-            config_local_path=args.config_local,
+            config_local_path=effective_config_local,
             open_window=open_window,
             show_mini_hud=show_mini_hud,
             port_override=args.port,

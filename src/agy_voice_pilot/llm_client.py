@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator, Sequence
@@ -20,12 +21,13 @@ def _default_urlopen(req: urllib.request.Request, timeout: float) -> Any:
     return urllib.request.urlopen(req, timeout=timeout)
 
 
-def list_models(
+def probe_models_status(
     base_url: str,
     timeout_sec: float = 2.0,
     opener_fn: Callable[[urllib.request.Request, float], Any] | None = None,
-) -> list[str]:
-    """Query GET {base_url}/models and return sorted model IDs (empty list if offline)."""
+) -> tuple[list[str], bool, str | None, float]:
+    """Query GET {base_url}/models and return (models, online, error_detail, latency_ms)."""
+    started = time.perf_counter()
     url = f"{base_url.rstrip('/')}/models"
     req = urllib.request.Request(
         url=url,
@@ -42,15 +44,31 @@ def list_models(
             raw = resp.read()
         data = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw))
         items = data.get("data") if isinstance(data, dict) else None
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
         if not isinstance(items, list):
-            return []
+            return [], True, None, elapsed_ms
         ids = [
             str(item["id"]).strip() for item in items if isinstance(item, dict) and item.get("id")
         ]
-        return sorted(dict.fromkeys(ids))
+        return sorted(dict.fromkeys(ids)), True, None, elapsed_ms
     except Exception as exc:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
         logger.debug("Could not fetch LM Studio models from %s: %s", url, exc)
-        return []
+        return [], False, str(exc), elapsed_ms
+
+
+def list_models(
+    base_url: str,
+    timeout_sec: float = 2.0,
+    opener_fn: Callable[[urllib.request.Request, float], Any] | None = None,
+) -> list[str]:
+    """Query GET {base_url}/models and return sorted model IDs (empty list if offline)."""
+    models, _online, _err, _ms = probe_models_status(
+        base_url=base_url,
+        timeout_sec=timeout_sec,
+        opener_fn=opener_fn,
+    )
+    return models
 
 
 def build_multimodal_user_content(
@@ -100,43 +118,95 @@ def stream_chat_completion(
         method="POST",
     )
     open_fn = opener_fn or _default_urlopen
+    if cancel_event is not None and cancel_event.is_set():
+        return
     resp = open_fn(req, max(1.0, float(timeout_sec)))
 
-    def _iter_lines(stream_obj: Any) -> Iterator[str]:
-        for raw_line in stream_obj:
-            if cancel_event is not None and cancel_event.is_set():
-                break
-            if isinstance(raw_line, (bytes, bytearray)):
-                line = raw_line.decode("utf-8", errors="replace").strip()
-            else:
-                line = str(raw_line).strip()
-            if not line or not line.startswith("data:"):
-                continue
-            data_str = line[5:].strip()
-            if data_str == "[DONE]":
-                break
+    def _force_close_stream(stream_obj: Any) -> None:
+        raw_fp = getattr(stream_obj, "fp", None)
+        raw_sock = getattr(getattr(raw_fp, "raw", None), "_sock", None)
+        if raw_sock is not None:
             try:
-                chunk = json.loads(data_str)
-            except json.JSONDecodeError:
-                continue
-            choices = chunk.get("choices")
-            if not isinstance(choices, list) or not choices:
-                continue
-            delta = choices[0].get("delta")
-            if isinstance(delta, dict):
-                token = delta.get("content")
-                if isinstance(token, str) and token:
-                    yield token
-            else:
-                msg = choices[0].get("message")
-                if isinstance(msg, dict) and isinstance(msg.get("content"), str) and msg["content"]:
-                    yield msg["content"]
+                raw_sock.shutdown(2)
+            except Exception:
+                pass
+            try:
+                raw_sock.close()
+            except Exception:
+                pass
+        close_fn = getattr(stream_obj, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
 
-    if hasattr(resp, "__enter__") and hasattr(resp, "__exit__"):
-        with resp as ctx:
-            yield from _iter_lines(ctx)
-    else:
-        yield from _iter_lines(resp)
+    stream_done = threading.Event()
+    watcher: threading.Thread | None = None
+    if cancel_event is not None:
+
+        def _watch_cancel() -> None:
+            while not stream_done.is_set():
+                if cancel_event.wait(timeout=0.05):
+                    _force_close_stream(resp)
+                    return
+
+        watcher = threading.Thread(
+            target=_watch_cancel,
+            name="agy-llm-cancel-watch",
+            daemon=True,
+        )
+        watcher.start()
+
+    def _iter_lines(stream_obj: Any) -> Iterator[str]:
+        try:
+            for raw_line in stream_obj:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                if isinstance(raw_line, (bytes, bytearray)):
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                else:
+                    line = str(raw_line).strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+                choices = chunk.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    continue
+                delta = choices[0].get("delta")
+                if isinstance(delta, dict):
+                    token = delta.get("content")
+                    if isinstance(token, str) and token:
+                        yield token
+                else:
+                    msg = choices[0].get("message")
+                    if (
+                        isinstance(msg, dict)
+                        and isinstance(msg.get("content"), str)
+                        and msg["content"]
+                    ):
+                        yield msg["content"]
+        except (OSError, ValueError):
+            # Expected when cancel watcher force-closes an actively blocked socket
+            if cancel_event is None or not cancel_event.is_set():
+                raise
+
+    try:
+        if hasattr(resp, "__enter__") and hasattr(resp, "__exit__"):
+            with resp as ctx:
+                yield from _iter_lines(ctx)
+        else:
+            yield from _iter_lines(resp)
+    finally:
+        stream_done.set()
+        if watcher is not None:
+            watcher.join(timeout=0.2)
 
 
 class SentenceStreamBuffer:

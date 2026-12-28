@@ -21,7 +21,7 @@
           </div>
           <div>
             <div class="brand-title">agy-voice-pilot</div>
-            <div class="brand-sub" id="versionTag">v1.0.0 · Local Desktop</div>
+            <div class="brand-sub" id="versionTag">v1.0.1 · Local Desktop</div>
           </div>
         </div>
         <button class="btn btn-primary btn-sm" id="newChatBtn" type="button" aria-label="Start new chat session">
@@ -89,6 +89,11 @@
                 <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
               </svg>
             </button>
+          </div>
+
+          <div class="lm-status-chip" id="lmStatusChip" data-online="unknown" title="LM Studio local endpoint health">
+            <span class="pill-dot" id="lmStatusDot"></span>
+            <span id="lmStatusText">LM: ...</span>
           </div>
 
           <button class="btn btn-ghost btn-xs" id="copyBridgeRulesBtn" type="button" title="Copy Antigravity Bridge Rules (reply.txt protocol)">
@@ -167,6 +172,20 @@
         <span class="hotkey-hints" id="hotkeyHints">F9: Push-to-Talk · F12: Emergency Stop · Ctrl+Alt+R: Read Clipboard · Esc: Cancel</span>
       </div>
 
+      <!-- Non-Blocking Service / Fallback Banner -->
+      <div class="status-banner hidden" id="statusBanner" data-level="warning" role="status" aria-live="polite">
+        <div class="status-banner-main">
+          <span class="status-banner-dot" aria-hidden="true"></span>
+          <strong class="status-banner-title" id="statusBannerTitle">Notice</strong>
+          <span class="status-banner-text" id="statusBannerText"></span>
+        </div>
+        <div class="status-banner-actions">
+          <button class="btn btn-ghost btn-xs hidden" id="statusBannerActionBtn" type="button"></button>
+          <button class="btn btn-ghost btn-xs hidden" id="statusBannerAltBtn" type="button"></button>
+          <button class="icon-btn icon-btn-xs" id="statusBannerCloseBtn" type="button" aria-label="Dismiss notice">×</button>
+        </div>
+      </div>
+
       <!-- Chat Stream -->
       <main class="chat-stream" id="chatStream" aria-label="Conversation messages"></main>
 
@@ -192,6 +211,11 @@
             <span class="pill-dot"></span>
             <span id="callBargeInLabel">Barge-In (Headphones): OFF</span>
           </button>
+
+          <div class="call-hud-pill" id="callHudPill" aria-label="Call mode FPS and latency telemetry">
+            <span class="call-hud-dot" id="callHudDot"></span>
+            <span id="callHudText">Mascot v2 · 60 FPS · WS OK</span>
+          </div>
         </div>
 
         <div class="call-stage-wrap">
@@ -505,7 +529,10 @@
         </label>
 
         <div class="drawer-footer">
-          <button class="btn btn-ghost btn-sm" type="button" id="drawerQuitBtn" title="Quit server &amp; free VRAM">Quit Server</button>
+          <div class="drawer-footer-left">
+            <button class="btn btn-ghost btn-sm" type="button" id="drawerQuitBtn" title="Quit server &amp; free VRAM">Quit Server</button>
+            <button class="btn btn-danger-ghost btn-sm" type="button" id="resetConfigBtn" title="Reset editable preferences to defaults">Reset Defaults</button>
+          </div>
           <button class="btn btn-primary" type="submit" id="saveConfigBtn">Save to config.local.json</button>
         </div>
       </form>
@@ -520,7 +547,7 @@
               <option value="pronunciation">pronunciation</option>
               <option value="workflow">workflow</option>
             </select>
-            <label class="checkbox-field" style="margin:0;">
+            <label class="checkbox-field checkbox-compact">
               <input type="checkbox" id="memoryPinCheck" />
               <span>Pinned</span>
             </label>
@@ -528,6 +555,23 @@
           <div class="input-with-btn">
             <input type="text" id="memoryContentInput" placeholder="e.g., Always run pytest -q before finishing" aria-label="New memory fact" />
             <button class="btn btn-primary btn-xs" id="addMemoryBtn" type="button">Add</button>
+          </div>
+        </div>
+        <div class="memory-toolbar">
+          <input id="memorySearchInput" type="search" placeholder="Search memories..." aria-label="Search companion memories" autocomplete="off" />
+          <select id="memoryFilterCategory" aria-label="Filter memories by category">
+            <option value="">All categories</option>
+            <option value="preference">preference</option>
+            <option value="project">project</option>
+            <option value="pronunciation">pronunciation</option>
+            <option value="workflow">workflow</option>
+          </select>
+        </div>
+        <div class="memory-meta-bar">
+          <span class="memory-count" id="memoryCountLabel">0 memories</span>
+          <div class="memory-meta-actions">
+            <button class="btn btn-ghost btn-xs" id="exportMemoriesBtn" type="button" title="Download memories JSON backup">Export JSON</button>
+            <button class="btn btn-danger-ghost btn-xs" id="clearMemoriesBtn" type="button" title="Clear all saved memories (2-step confirmation)">Clear All</button>
           </div>
         </div>
         <div class="memory-list" id="memoryList" aria-label="Saved companion memories"></div>
@@ -610,7 +654,37 @@
       <input type="text" id="paletteInput" placeholder="Search actions, sessions, profiles, macros, apps... (Ctrl+K)" autocomplete="off" aria-label="Command palette search" />
       <kbd>Esc</kbd>
     </div>
+    <div class="palette-confirm-bar hidden" id="paletteConfirmBar" role="alert">
+      <span class="palette-confirm-text" id="paletteConfirmText">Confirm destructive action?</span>
+      <div class="palette-confirm-actions">
+        <button class="btn btn-danger btn-xs" id="paletteConfirmYesBtn" type="button">Confirm (Enter)</button>
+        <button class="btn btn-ghost btn-xs" id="paletteConfirmNoBtn" type="button">Cancel (Esc)</button>
+      </div>
+    </div>
     <div class="palette-list" id="paletteList" role="listbox" aria-label="Command palette results"></div>
+  </div>
+
+  <!-- Accessible In-App Dialog / 2-Step Destructive Confirmation Modal -->
+  <div class="modal-backdrop hidden" id="appDialogBackdrop" aria-hidden="true"></div>
+  <div class="modal app-dialog-modal hidden" id="appDialogModal" role="dialog" aria-modal="true" aria-labelledby="appDialogTitle">
+    <div class="modal-header">
+      <h3 id="appDialogTitle">Confirm Action</h3>
+      <button class="icon-btn" id="appDialogCloseBtn" type="button" aria-label="Close dialog">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18" />
+          <line x1="6" y1="6" x2="18" y2="18" />
+        </svg>
+      </button>
+    </div>
+    <p class="modal-hint" id="appDialogMessage"></p>
+    <div class="app-dialog-input-wrap hidden" id="appDialogInputWrap">
+      <input type="text" id="appDialogInput" autocomplete="off" />
+    </div>
+    <div class="app-dialog-step-note hidden" id="appDialogStepNote">Step 2 of 2: Click Confirm Permanently to proceed.</div>
+    <div class="app-dialog-actions">
+      <button class="btn btn-ghost btn-sm" id="appDialogCancelBtn" type="button">Cancel</button>
+      <button class="btn btn-primary btn-sm" id="appDialogConfirmBtn" type="button">Confirm</button>
+    </div>
   </div>
 
   <!-- Screenshot Click-to-Zoom Lightbox -->

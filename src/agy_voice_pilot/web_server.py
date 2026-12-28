@@ -42,12 +42,17 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .chat_store import ChatStore
-from .config import AppConfig, save_local_config_updates
+from .config import (
+    AppConfig,
+    load_config,
+    reset_local_config_editable_fields,
+    save_local_config_updates,
+)
 from .hotkeys import HotkeyMatcher
 from .llm_client import (
     SentenceStreamBuffer,
     build_multimodal_user_content,
-    list_models,
+    probe_models_status,
     stream_chat_completion,
 )
 from .memory_store import MemoryStore
@@ -70,6 +75,10 @@ MAX_AVATAR_BYTES = 5 * 1024 * 1024  # 5 MB
 REPLAY_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,40}$")
 MAX_AUDIO_REPLAY_ITEMS = 5
 MAX_AUDIO_REPLAY_BYTES = 10 * 1024 * 1024  # 10 MB total RAM cap
+MAX_WS_CLIENTS = 16
+WS_SEND_TIMEOUT_SEC = 1.5
+MAX_WS_INCOMING_BYTES = 65_536
+_TELEMETRY_EVENT_TYPES: frozenset[str] = frozenset({"rms_level", "tts_level"})
 
 
 class AudioReplayRingBuffer:
@@ -531,6 +540,7 @@ class VoiceChatbotController:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._last_rms_emit = 0.0
         self._last_tts_level_emit = 0.0
+        self._pending_telemetry_broadcasts = 0
 
         self.status: str = "IDLE"
         self.detail: str = f"Ready ({pilot_app.stt.backend_label})"
@@ -557,6 +567,9 @@ class VoiceChatbotController:
         ).strip()
         self.active_model: str = self.config.post_process.model
         self.available_models: list[str] = []
+        self.lm_studio_online: bool | None = None
+        self.lm_studio_error: str | None = None
+        self.lm_studio_latency_ms: float = 0.0
         self.active_session_id: str = self._ensure_initial_session()
         self.speaking_message_id: int | None = None
 
@@ -904,6 +917,34 @@ class VoiceChatbotController:
             if self._active_gen_cancel is not None:
                 self._active_gen_cancel.set()
             self._stream_cancel.set()
+            ws_clients = list(self._ws_clients)
+            self._ws_clients.clear()
+        loop = self._loop
+        if ws_clients and loop is not None and not loop.is_closed():
+
+            async def _close_all() -> None:
+                await asyncio.gather(
+                    *(
+                        asyncio.wait_for(
+                            ws.close(code=1001, reason="Server shutting down"),
+                            timeout=0.5,
+                        )
+                        for ws in ws_clients
+                    ),
+                    return_exceptions=True,
+                )
+
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            try:
+                if running is loop:
+                    asyncio.create_task(_close_all())
+                else:
+                    loop.call_soon_threadsafe(asyncio.create_task, _close_all())
+            except RuntimeError:
+                pass
         if self.antigravity_runner is not None:
             try:
                 self.antigravity_runner.kill_active()
@@ -913,47 +954,82 @@ class VoiceChatbotController:
         self.progressive_tts.shutdown()
         self.memory_store.close()
 
-    async def register_ws(self, ws: WebSocket) -> None:
+    async def register_ws(self, ws: WebSocket) -> bool:
         with self._lock:
+            if len(self._ws_clients) >= MAX_WS_CLIENTS:
+                return False
             self._ws_clients.add(ws)
+            return True
 
     async def unregister_ws(self, ws: WebSocket) -> None:
         with self._lock:
             self._ws_clients.discard(ws)
 
-    async def _broadcast_async(self, payload: dict[str, Any]) -> None:
-        with self._lock:
-            clients = list(self._ws_clients)
-        if not clients:
-            return
-        stale: list[WebSocket] = []
-        for ws in clients:
+    async def _send_one_ws(self, ws: WebSocket, payload: dict[str, Any]) -> WebSocket | None:
+        try:
+            await asyncio.wait_for(ws.send_json(payload), timeout=WS_SEND_TIMEOUT_SEC)
+            return None
+        except Exception:
             try:
-                await ws.send_json(payload)
+                await asyncio.wait_for(ws.close(code=1011, reason="Send timeout"), timeout=0.25)
             except Exception:
-                stale.append(ws)
-        if stale:
+                pass
+            return ws
+
+    async def _broadcast_async(self, payload: dict[str, Any], is_telemetry: bool = False) -> None:
+        try:
             with self._lock:
-                for ws in stale:
-                    self._ws_clients.discard(ws)
+                clients = list(self._ws_clients)
+            if not clients:
+                return
+            results = await asyncio.gather(
+                *(self._send_one_ws(ws, payload) for ws in clients),
+                return_exceptions=True,
+            )
+            stale: list[Any] = [
+                res for res in results if res is not None and not isinstance(res, BaseException)
+            ]
+            if stale:
+                with self._lock:
+                    for ws in stale:
+                        self._ws_clients.discard(ws)
+        finally:
+            if is_telemetry:
+                with self._lock:
+                    self._pending_telemetry_broadcasts = max(
+                        0, self._pending_telemetry_broadcasts - 1
+                    )
 
     def broadcast(self, payload: dict[str, Any]) -> None:
-        """Thread-safe JSON broadcast to all connected WebSocket clients."""
+        """Thread-safe JSON broadcast with telemetry backpressure protection."""
         loop = self._loop
         if loop is None or loop.is_closed():
             return
+        is_telemetry = str(payload.get("type") or "") in _TELEMETRY_EVENT_TYPES
+        if is_telemetry:
+            with self._lock:
+                if self._pending_telemetry_broadcasts >= 4:
+                    return
+                self._pending_telemetry_broadcasts += 1
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:
             running = None
 
         if running is loop:
-            asyncio.create_task(self._broadcast_async(payload))
+            asyncio.create_task(self._broadcast_async(payload, is_telemetry=is_telemetry))
         else:
             try:
-                loop.call_soon_threadsafe(asyncio.create_task, self._broadcast_async(payload))
+                loop.call_soon_threadsafe(
+                    asyncio.create_task,
+                    self._broadcast_async(payload, is_telemetry=is_telemetry),
+                )
             except RuntimeError:
-                pass
+                if is_telemetry:
+                    with self._lock:
+                        self._pending_telemetry_broadcasts = max(
+                            0, self._pending_telemetry_broadcasts - 1
+                        )
 
     # ---- Callbacks invoked from VoicePilotApp ----
 
@@ -1351,15 +1427,28 @@ class VoiceChatbotController:
             return self.active_session_id
 
     def refresh_models(self) -> list[str]:
-        models = list_models(
+        models, online, error_detail, latency_ms = probe_models_status(
             base_url=self.config.post_process.base_url,
             timeout_sec=1.5,
             opener_fn=self._llm_opener_fn,
         )
         with self._lock:
             self.available_models = models
+            self.lm_studio_online = online
+            self.lm_studio_error = error_detail
+            self.lm_studio_latency_ms = round(float(latency_ms), 1)
             if models and self.active_model not in models:
                 self.active_model = models[0]
+        self.broadcast(
+            {
+                "type": "lm_studio_status",
+                "online": online,
+                "error": error_detail,
+                "latency_ms": round(float(latency_ms), 1),
+                "models": list(models),
+                "active_model": self.active_model,
+            }
+        )
         return models
 
     def list_prompts_and_macros(self) -> list[dict[str, str]]:
@@ -1700,12 +1789,19 @@ class VoiceChatbotController:
                     and getattr(self.antigravity_runner, "is_available", False)
                 ),
                 "antigravity_cli_name": cli_info.name if cli_info is not None else "",
+                "runner_dry_run": bool(
+                    self.antigravity_runner is not None
+                    and getattr(self.antigravity_runner, "is_dry_run", False)
+                ),
                 "workspace_dir": str(self._effective_workspace_dir()),
                 "workspace_profiles": dict(self.config.ui.workspace_profiles),
                 "active_workspace_profile": self.active_workspace_profile,
                 "memory_enabled": bool(self.config.memory.enabled),
                 "active_model": self.active_model,
                 "models": list(self.available_models),
+                "lm_studio_online": self.lm_studio_online,
+                "lm_studio_error": self.lm_studio_error,
+                "lm_studio_latency_ms": self.lm_studio_latency_ms,
                 "active_session_id": self.get_or_create_active_session_id(),
                 "post_process_enabled": bool(self.config.post_process.enabled),
                 "mcp_enabled": self.mcp_enabled,
@@ -1975,6 +2071,91 @@ class VoiceChatbotController:
 
         self.broadcast(self.get_state_snapshot())
         return self.get_editable_config_snapshot()
+
+    def reset_editable_config(self) -> dict[str, Any]:
+        """Reset editable user preferences to config.example.json defaults while keeping paths."""
+        reset_local_config_editable_fields(self.config_local_path)
+        fresh = load_config(
+            project_root=self.config.project_root,
+            local_path=self.config_local_path,
+            env={},
+            create_dirs=False,
+        )
+        default_patch: dict[str, Any] = {
+            "language": fresh.language,
+            "stt": {"input_device": fresh.stt.input_device},
+            "dispatcher": {
+                "default_mode": fresh.dispatcher.default_mode,
+                "auto_send_countdown_sec": fresh.dispatcher.auto_send_countdown_sec,
+            },
+            "post_process": {
+                "enabled": fresh.post_process.enabled,
+                "base_url": fresh.post_process.base_url,
+                "model": fresh.post_process.model,
+                "mode": fresh.post_process.mode,
+                "timeout_sec": fresh.post_process.timeout_sec,
+                "temperature": fresh.post_process.temperature,
+                "max_tokens": fresh.post_process.max_tokens,
+                "reasoning_effort": fresh.post_process.reasoning_effort,
+                "glossary": list(fresh.post_process.glossary),
+            },
+            "tts": {
+                "enabled": fresh.tts.enabled,
+                "voice_vi": fresh.tts.voice_vi,
+                "voice_vi_alt": fresh.tts.voice_vi_alt,
+                "voice_en": fresh.tts.voice_en,
+                "rate": fresh.tts.rate,
+                "volume": fresh.tts.volume,
+                "offline_fallback": fresh.tts.offline_fallback,
+            },
+            "hotkeys": {
+                "push_to_talk": fresh.hotkeys.push_to_talk,
+                "emergency_stop": fresh.hotkeys.emergency_stop,
+                "read_clipboard": fresh.hotkeys.read_clipboard,
+            },
+            "voice_macros": {
+                "enabled": fresh.voice_macros.enabled,
+                "prompts": dict(fresh.voice_macros.prompts),
+            },
+            "desktop_commander": {
+                "enabled": fresh.desktop_commander.enabled,
+                "use_llm_intent_parser": fresh.desktop_commander.use_llm_intent_parser,
+                "scan_start_menu": fresh.desktop_commander.scan_start_menu,
+                "confirm_destructive_only": fresh.desktop_commander.confirm_destructive_only,
+                "apps": dict(fresh.desktop_commander.apps),
+                "links": dict(fresh.desktop_commander.links),
+            },
+            "emergency_stop": {
+                "mouse_corner_failsafe": fresh.emergency_stop.mouse_corner_failsafe,
+                "send_ctrl_c_on_stop": fresh.emergency_stop.send_ctrl_c_on_stop,
+                "beep_on_stop": fresh.emergency_stop.beep_on_stop,
+            },
+            "ui": {
+                "default_engine": fresh.ui.default_engine,
+                "antigravity_mode": fresh.ui.antigravity_mode,
+                "workspace_dir": fresh.ui.workspace_dir,
+                "workspace_profiles": dict(fresh.ui.workspace_profiles),
+                "active_workspace_profile": fresh.ui.active_workspace_profile,
+                "auto_read_tts": fresh.ui.auto_read_tts,
+                "show_mini_hud": fresh.ui.show_mini_hud,
+                "app_window_mode": fresh.ui.app_window_mode,
+            },
+            "memory": {
+                "enabled": fresh.memory.enabled,
+                "max_context_chars": fresh.memory.max_context_chars,
+            },
+            "call_mode": {
+                "avatar_style": fresh.call_mode.avatar_style,
+                "hands_free_silence_sec": fresh.call_mode.hands_free_silence_sec,
+                "hands_free_speech_threshold": fresh.call_mode.hands_free_speech_threshold,
+                "hands_free_max_utterance_sec": fresh.call_mode.hands_free_max_utterance_sec,
+                "barge_in_enabled": fresh.call_mode.barge_in_enabled,
+                "barge_in_multiplier": fresh.call_mode.barge_in_multiplier,
+            },
+        }
+        updated = self.apply_config_patch(default_patch)
+        reset_local_config_editable_fields(self.config_local_path)
+        return updated
 
     def send_user_message_async(
         self,
@@ -2396,6 +2577,18 @@ class VoiceChatbotController:
                         self.progressive_tts.enqueue(tts_gen, completed)
         except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
             error_text = f"LM Studio error: {exc}"
+            with self._lock:
+                self.lm_studio_online = False
+                self.lm_studio_error = str(exc)
+            self.broadcast(
+                {
+                    "type": "lm_studio_status",
+                    "online": False,
+                    "error": str(exc),
+                    "models": list(self.available_models),
+                    "active_model": self.active_model,
+                }
+            )
             if not collected and not cancel_event.is_set():
                 lm_unreachable = True
             logger.warning("LM Studio unreachable (%s) — checking Antigravity fallback", exc)
@@ -2403,6 +2596,10 @@ class VoiceChatbotController:
             error_text = f"LM Studio error: {exc}"
             logger.warning("LM Studio stream failed: %s", exc)
         finally:
+            if collected:
+                with self._lock:
+                    self.lm_studio_online = True
+                    self.lm_studio_error = None
             self._finish_generation(cancel_event)
 
         # Seamless auto-failover to Antigravity when Local AI (LM Studio) is not running
@@ -2607,7 +2804,17 @@ class VoiceChatbotController:
             try:
                 self.pilot.set_hands_free(target)
             except Exception as exc:
+                msg = f"Microphone unavailable or permission denied: {exc}"
                 self.on_pilot_status("BLOCKED", f"Hands-Free mic error: {exc}")
+                self.broadcast(
+                    {
+                        "type": "service_notice",
+                        "kind": "mic_error",
+                        "level": "warning",
+                        "title": "Hands-Free Microphone Unavailable",
+                        "message": msg,
+                    }
+                )
         elif action == "toggle_barge_in":
             desired = cmd.get("enabled")
             target = (
@@ -2732,6 +2939,42 @@ def _is_allowed_local_origin(origin: str | None) -> bool:
     return parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"}
 
 
+def _is_allowed_local_host(host: str | None) -> bool:
+    if not host:
+        return True
+    raw = host.strip().lower()
+    if raw.startswith("[::1]"):
+        return True
+    hostname = raw.split(":", 1)[0]
+    return hostname in {"127.0.0.1", "localhost", "testserver"}
+
+
+def _is_allowed_local_request(headers: Any) -> bool:
+    origin = headers.get("origin")
+    if not _is_allowed_local_origin(origin):
+        return False
+    fetch_site = str(headers.get("sec-fetch-site") or "").strip().lower()
+    if fetch_site == "cross-site":
+        return False
+    host = headers.get("host")
+    if not _is_allowed_local_host(host):
+        return False
+    return True
+
+
+_HTML_CSP = (
+    "default-src 'self'; "
+    "img-src 'self' data: blob:; "
+    "media-src 'self' blob:; "
+    "connect-src 'self' ws://127.0.0.1:* ws://localhost:*; "
+    "style-src 'self' 'unsafe-inline'; "
+    "script-src 'self'; "
+    "object-src 'none'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'"
+)
+
+
 def create_app(controller: VoiceChatbotController) -> FastAPI:
     """Create the localhost-only FastAPI application wired to `controller`."""
 
@@ -2754,13 +2997,28 @@ def create_app(controller: VoiceChatbotController) -> FastAPI:
     )
     app.state.controller = controller
 
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next: Callable[..., Any]) -> Response:
+        if not _is_allowed_local_host(request.headers.get("host")):
+            return PlainTextResponse("Forbidden host", status_code=403)
+        response: Response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        path = request.url.path
+        if path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        elif path == "/":
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["Content-Security-Policy"] = _HTML_CSP
+        return response
+
     def require_auth(
         request: Request,
         x_agy_token: str | None = Header(default=None, alias="X-Agy-Token"),
         token: str | None = Query(default=None),
     ) -> None:
-        origin = request.headers.get("origin")
-        if not _is_allowed_local_origin(origin):
+        if not _is_allowed_local_request(request.headers):
             raise HTTPException(status_code=403, detail="Cross-origin access forbidden")
         provided = x_agy_token or token or ""
         if not provided or not secrets.compare_digest(provided, controller.auth_token):
@@ -2823,7 +3081,13 @@ def create_app(controller: VoiceChatbotController) -> FastAPI:
     @app.get("/api/models", dependencies=[Depends(require_auth)])
     async def api_models() -> dict[str, Any]:
         models = await asyncio.to_thread(controller.refresh_models)
-        return {"models": models, "active_model": controller.active_model}
+        return {
+            "models": models,
+            "active_model": controller.active_model,
+            "lm_studio_online": controller.lm_studio_online,
+            "lm_studio_error": controller.lm_studio_error,
+            "lm_studio_latency_ms": controller.lm_studio_latency_ms,
+        }
 
     @app.get("/api/prompts", dependencies=[Depends(require_auth)])
     async def api_prompts() -> dict[str, Any]:
@@ -2892,7 +3156,17 @@ def create_app(controller: VoiceChatbotController) -> FastAPI:
             try:
                 await asyncio.to_thread(controller.pilot.set_hands_free, target)
             except Exception as exc:
-                raise HTTPException(status_code=500, detail=str(exc)) from exc
+                msg = f"Microphone unavailable or permission denied: {exc}"
+                controller.broadcast(
+                    {
+                        "type": "service_notice",
+                        "kind": "mic_error",
+                        "level": "warning",
+                        "title": "Hands-Free Microphone Unavailable",
+                        "message": msg,
+                    }
+                )
+                raise HTTPException(status_code=503, detail=msg) from exc
         return {
             "hands_free": bool(
                 getattr(getattr(controller.pilot, "hands_free", None), "is_active", False)
@@ -2960,9 +3234,7 @@ def create_app(controller: VoiceChatbotController) -> FastAPI:
         if found is None:
             raise HTTPException(status_code=404, detail="Capture not found")
         data, mime, _path = found
-        return Response(
-            content=data, media_type=mime, headers={"Cache-Control": "private, max-age=3600"}
-        )
+        return Response(content=data, media_type=mime, headers={"Cache-Control": "no-store"})
 
     # ---- Authenticated Companion Memory & Workspace Profiles ----
 
@@ -3004,6 +3276,27 @@ def create_app(controller: VoiceChatbotController) -> FastAPI:
             raise HTTPException(status_code=404, detail="Memory not found")
         controller.broadcast({"type": "memories_updated", "memory": updated})
         return {"memory": updated}
+
+    @app.get("/api/memories/export", dependencies=[Depends(require_auth)])
+    async def api_export_memories() -> Response:
+        payload = controller.memory_store.export_memories_payload()
+        raw_json = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+        return Response(
+            content=raw_json.encode("utf-8"),
+            media_type="application/json; charset=utf-8",
+            headers={
+                "Content-Disposition": 'attachment; filename="agy-memories-backup.json"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.delete("/api/memories", dependencies=[Depends(require_auth)])
+    async def api_clear_memories() -> dict[str, Any]:
+        deleted_count = controller.memory_store.clear_memories()
+        controller.broadcast(
+            {"type": "memories_updated", "cleared": True, "deleted_count": deleted_count}
+        )
+        return {"cleared": True, "deleted_count": deleted_count}
 
     @app.delete("/api/memories/{memory_id}", dependencies=[Depends(require_auth)])
     async def api_delete_memory(memory_id: int) -> dict[str, Any]:
@@ -3134,6 +3427,11 @@ def create_app(controller: VoiceChatbotController) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"config": updated}
 
+    @app.post("/api/config/reset", dependencies=[Depends(require_auth)])
+    async def api_reset_config() -> dict[str, Any]:
+        updated = controller.reset_editable_config()
+        return {"reset": True, "config": updated}
+
     # ---- Authenticated Direct Controls ----
 
     @app.post("/api/control/estop", dependencies=[Depends(require_auth)])
@@ -3202,21 +3500,37 @@ def create_app(controller: VoiceChatbotController) -> FastAPI:
 
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket, token: str = Query(default="")) -> None:
-        origin = ws.headers.get("origin")
-        if not _is_allowed_local_origin(origin) or not secrets.compare_digest(
+        if not _is_allowed_local_request(ws.headers) or not secrets.compare_digest(
             token, controller.auth_token
         ):
             await ws.close(code=4401, reason="Unauthorized")
             return
 
+        with controller._lock:
+            if len(controller._ws_clients) >= MAX_WS_CLIENTS:
+                await ws.close(code=4429, reason="Too many WebSocket connections")
+                return
+
         await ws.accept()
-        await controller.register_ws(ws)
+        if not await controller.register_ws(ws):
+            await ws.close(code=4429, reason="Too many WebSocket connections")
+            return
         try:
             await ws.send_json(controller.get_state_snapshot())
             while True:
-                data = await ws.receive_json()
-                if isinstance(data, dict):
-                    controller.handle_ws_command(data)
+                raw_text = await ws.receive_text()
+                if len(raw_text.encode("utf-8")) > MAX_WS_INCOMING_BYTES:
+                    continue
+                try:
+                    data = json.loads(raw_text)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                if str(data.get("action") or data.get("type") or "").strip().lower() == "ping":
+                    await ws.send_json({"type": "pong", "ts": round(time.time(), 3)})
+                    continue
+                controller.handle_ws_command(data)
         except WebSocketDisconnect:
             pass
         except Exception as exc:

@@ -25,8 +25,10 @@
       this.pngGlow = opts.pngGlow;
       this.pngEmpty = opts.pngEmpty;
       this.token = opts.token || "";
+      this.onMetrics = typeof opts.onMetrics === "function" ? opts.onMetrics : null;
 
       this.active = false;
+      this._destroyed = false;
       this.avatarStyle = "mascot";
       this.status = "IDLE";
       this.targetRms = 0;
@@ -41,6 +43,10 @@
       this._rafId = null;
       this._lastTime = 0;
       this._elapsed = 0;
+      this._fpsFrames = 0;
+      this._fpsLastReport = 0;
+      this._currentFps = 0;
+      this._resizeObserver = null;
       this._nextBlinkAt = 2.8;
       this._blinkProgress = 0; // 0 = open, 1 = closed
       this._blinkActive = false;
@@ -72,17 +78,83 @@
       }));
 
       this._onVisibilityChange = () => {
+        if (this._destroyed) return;
         if (document.hidden) {
-          if (this._rafId !== null) {
-            cancelAnimationFrame(this._rafId);
-            this._rafId = null;
-          }
+          this._stopLoop();
         } else if (this.active && this._rafId === null) {
-          this._lastTime = performance.now();
-          this._rafId = requestAnimationFrame((now) => this._tick(now));
+          this._startLoop();
         }
       };
       document.addEventListener("visibilitychange", this._onVisibilityChange);
+
+      if (typeof window.ResizeObserver === "function" && this.canvas) {
+        this._resizeObserver = new window.ResizeObserver(() => {
+          if (this.active && !this._destroyed && this.avatarStyle !== "pngtuber") {
+            this._renderCanvas(0.016);
+          }
+        });
+        this._resizeObserver.observe(this.canvas);
+      }
+    }
+
+    _hasAnyPng() {
+      const s = this.avatarStates;
+      return Boolean(s.idle || s.blink || s.talk || s.think);
+    }
+
+    _emitMetrics(fps) {
+      if (!this.onMetrics) return;
+      try {
+        this.onMetrics({
+          fps: Math.round(fps),
+          style: this.avatarStyle,
+          active: this.active,
+        });
+      } catch (_) {}
+    }
+
+    _startLoop() {
+      if (this._destroyed || !this.active || document.hidden || this._rafId !== null) return;
+      if (this.avatarStyle === "pngtuber" && !this._hasAnyPng()) {
+        this._updatePngTuberDom(0);
+        this._emitMetrics(0);
+        return;
+      }
+      const now = performance.now();
+      this._lastTime = now;
+      this._fpsLastReport = now;
+      this._fpsFrames = 0;
+      this._rafId = requestAnimationFrame((ts) => this._tick(ts));
+    }
+
+    _stopLoop() {
+      if (this._rafId !== null) {
+        cancelAnimationFrame(this._rafId);
+        this._rafId = null;
+      }
+    }
+
+    destroy() {
+      if (this._destroyed) return;
+      this._destroyed = true;
+      this.active = false;
+      this._stopLoop();
+      document.removeEventListener("visibilitychange", this._onVisibilityChange);
+      if (this._resizeObserver) {
+        try {
+          this._resizeObserver.disconnect();
+        } catch (_) {}
+        this._resizeObserver = null;
+      }
+      if (this.canvas) {
+        const ctx = this.canvas.getContext("2d");
+        if (ctx) ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+      }
+      if (this.pngImg) {
+        this.pngImg.removeAttribute("src");
+        this.pngImg.style.transform = "";
+      }
+      this._currentPngKey = "";
     }
 
     setPointerTarget(nx, ny) {
@@ -117,23 +189,35 @@
     }
 
     setActive(isActive) {
+      if (this._destroyed) return;
       this.active = Boolean(isActive);
       if (this.active) {
         this._syncStageVisibility();
-        if (!document.hidden && this._rafId === null) {
-          this._lastTime = performance.now();
-          this._rafId = requestAnimationFrame((now) => this._tick(now));
-        }
-      } else if (this._rafId !== null) {
-        cancelAnimationFrame(this._rafId);
-        this._rafId = null;
+        this._startLoop();
+      } else {
+        this._stopLoop();
+        this.smoothRms = 0;
+        this.smoothTts = 0;
+        this._currentFps = 0;
       }
     }
 
     setAvatarStyle(style) {
+      if (this._destroyed) return;
       if (style === "mascot" || style === "orb" || style === "pngtuber") {
         this.avatarStyle = style;
         this._syncStageVisibility();
+        if (this.active) {
+          if (style === "pngtuber" && !this._hasAnyPng()) {
+            this._stopLoop();
+            this._emitMetrics(0);
+          } else {
+            this._startLoop();
+            if (style !== "pngtuber") {
+              this._renderCanvas(0.016);
+            }
+          }
+        }
       }
     }
 
@@ -157,6 +241,13 @@
       this.avatarVersion += 1;
       this._currentPngKey = "";
       this._syncStageVisibility();
+      if (this.active && this.avatarStyle === "pngtuber") {
+        if (this._hasAnyPng()) this._startLoop();
+        else {
+          this._stopLoop();
+          this._emitMetrics(0);
+        }
+      }
     }
 
     _syncStageVisibility() {
@@ -251,13 +342,26 @@
     }
 
     _tick(now) {
-      if (!this.active || document.hidden) {
+      if (this._destroyed || !this.active || document.hidden) {
+        this._rafId = null;
+        return;
+      }
+      if (this.avatarStyle === "pngtuber" && !this._hasAnyPng()) {
+        this._updatePngTuberDom(0);
         this._rafId = null;
         return;
       }
       const dt = Math.min(0.05, Math.max(0.001, (now - this._lastTime) / 1000));
       this._lastTime = now;
       this._elapsed += dt;
+      this._fpsFrames += 1;
+      const sinceReport = now - this._fpsLastReport;
+      if (sinceReport >= 500) {
+        this._currentFps = (this._fpsFrames * 1000) / sinceReport;
+        this._fpsFrames = 0;
+        this._fpsLastReport = now;
+        this._emitMetrics(this._currentFps);
+      }
 
       // Smooth cursor eye tracking
       this._pointerX += (this._pointerTargetX - this._pointerX) * Math.min(1, dt * 7);

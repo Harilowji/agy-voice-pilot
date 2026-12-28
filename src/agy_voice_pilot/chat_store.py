@@ -30,6 +30,7 @@ class ChatStore:
             timeout=10.0,
         )
         self._conn.row_factory = sqlite3.Row
+        self._closed = False
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -37,6 +38,8 @@ class ChatStore:
             cur = self._conn.cursor()
             cur.execute("PRAGMA journal_mode=WAL;")
             cur.execute("PRAGMA synchronous=NORMAL;")
+            cur.execute("PRAGMA busy_timeout=10000;")
+            cur.execute("PRAGMA temp_store=MEMORY;")
             cur.execute("PRAGMA foreign_keys=ON;")
             cur.execute(
                 """
@@ -74,10 +77,20 @@ class ChatStore:
 
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             try:
                 self._conn.close()
             except Exception:
                 pass
+
+    def __enter__(self) -> ChatStore:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        del args
+        self.close()
 
     @staticmethod
     def _row_to_session(row: sqlite3.Row) -> dict[str, Any]:

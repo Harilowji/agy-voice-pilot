@@ -19,10 +19,22 @@ import psutil
 logger = logging.getLogger(__name__)
 
 _CLI_CANDIDATES: tuple[str, ...] = ("agy", "antigravity", "gemini")
+MAX_RUNNER_PROMPT_CHARS = 32_000
 _WINDOWS_MCP_SESSION_SETTINGS: str = json.dumps(
     {"permissions": {"allow": ["mcp(windows-mcp)", "mcp(windows-mcp/*)", "mcp(windows-mcp:*)"]}},
     separators=(",", ":"),
 )
+
+
+def sanitize_runner_prompt(prompt: str, max_chars: int = MAX_RUNNER_PROMPT_CHARS) -> str:
+    """Strip NUL bytes and bound prompt length before passing to CLI argv."""
+    cleaned = str(prompt or "").replace("\x00", "").strip()
+    if not cleaned:
+        raise ValueError("Runner prompt cannot be empty")
+    cap = max(64, int(max_chars))
+    if len(cleaned) > cap:
+        cleaned = cleaned[:cap]
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -130,13 +142,27 @@ class AntigravityCliRunner:
         which_fn: Callable[[str], str | None] | None = None,
         popen_fn: Callable[..., Any] | None = None,
         kill_tree_fn: Callable[[Any], list[int]] | None = None,
+        dry_run: bool | None = None,
     ) -> None:
         self._which_fn = which_fn
         self._popen_fn = popen_fn or subprocess.Popen
         self._kill_tree_fn = kill_tree_fn or _kill_process_tree
-        self._cli_info: AntigravityCliInfo | None = detect_antigravity_cli(which_fn=which_fn)
+        if dry_run is None:
+            env_dry = os.environ.get("AGY_VOICE_RUNNER_DRY_RUN", "").strip().lower()
+            self._dry_run = env_dry in {"1", "true", "yes", "on"}
+        else:
+            self._dry_run = bool(dry_run)
+        self._cli_info: AntigravityCliInfo | None = (
+            AntigravityCliInfo(executable=Path("dry-run"), name="dry-run", supports_print=True)
+            if self._dry_run
+            else detect_antigravity_cli(which_fn=which_fn)
+        )
         self._lock = threading.Lock()
         self._active_proc: Any = None
+
+    @property
+    def is_dry_run(self) -> bool:
+        return self._dry_run
 
     @property
     def cli_info(self) -> AntigravityCliInfo | None:
@@ -172,6 +198,20 @@ class AntigravityCliRunner:
         auto_mode: bool = False,
     ) -> Iterator[str]:
         """Execute `prompt` non-interactively and yield UTF-8 stdout chunks as they arrive."""
+        safe_prompt = sanitize_runner_prompt(prompt)
+
+        if self._dry_run:
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            ws_name = workspace_dir.name if workspace_dir is not None else "workspace"
+            mode_label = "auto" if auto_mode else "standard"
+            preview = safe_prompt.splitlines()[0][:120]
+            yield (
+                f"[DRY-RUN Antigravity runner ({mode_label}, {ws_name})] "
+                f"No OS command executed. Prompt received: {preview}\n"
+            )
+            return
+
         if not self.is_available or self._cli_info is None:
             raise FileNotFoundError("No supported Antigravity/agy/gemini CLI found on PATH")
 
@@ -184,7 +224,7 @@ class AntigravityCliRunner:
 
         cmd = build_cli_command(
             self._cli_info,
-            prompt=prompt,
+            prompt=safe_prompt,
             workspace_dir=workspace_dir,
             auto_mode=auto_mode,
         )
@@ -217,9 +257,15 @@ class AntigravityCliRunner:
             try:
                 proc.wait(timeout=5.0)
             except Exception:
-                if cancel_event is not None and cancel_event.is_set():
-                    self.kill_active()
+                self.kill_active()
         finally:
+            poll_fn = getattr(proc, "poll", None)
+            if callable(poll_fn):
+                try:
+                    if poll_fn() is None:
+                        self._kill_tree_fn(proc)
+                except Exception:
+                    pass
             stdout = getattr(proc, "stdout", None)
             if stdout is not None:
                 try:

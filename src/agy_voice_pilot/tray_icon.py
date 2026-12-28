@@ -135,10 +135,18 @@ if sys.platform == "win32":
         ]
 
 
+_PRIVATE_WIN32_APIS: tuple[ctypes.WinDLL, ctypes.WinDLL, ctypes.WinDLL] | None = None
+
+
 def _configure_win32_apis() -> tuple[ctypes.WinDLL, ctypes.WinDLL, ctypes.WinDLL]:
-    user32 = ctypes.windll.user32
-    shell32 = ctypes.windll.shell32
-    kernel32 = ctypes.windll.kernel32
+    """Return module-private Win32 DLL handles isolated from shared ctypes.windll mutations."""
+    global _PRIVATE_WIN32_APIS
+    if _PRIVATE_WIN32_APIS is not None:
+        return _PRIVATE_WIN32_APIS
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
     kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
     kernel32.GetModuleHandleW.restype = wintypes.HMODULE
@@ -251,7 +259,8 @@ def _configure_win32_apis() -> tuple[ctypes.WinDLL, ctypes.WinDLL, ctypes.WinDLL
     shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(_NOTIFYICONDATAW)]
     shell32.Shell_NotifyIconW.restype = wintypes.BOOL
 
-    return user32, shell32, kernel32
+    _PRIVATE_WIN32_APIS = (user32, shell32, kernel32)
+    return _PRIVATE_WIN32_APIS
 
 
 class WindowsTrayIcon:

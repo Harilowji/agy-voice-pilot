@@ -487,11 +487,19 @@ def load_config(
         merged.setdefault("post_process", {})["mode"] = (
             env_map["AGY_VOICE_POST_PROCESS_MODE"].strip().lower()
         )
+    if env_map.get("AGY_VOICE_LLM_BASE_URL"):
+        merged.setdefault("post_process", {})["base_url"] = (
+            env_map["AGY_VOICE_LLM_BASE_URL"].strip()
+        )
     if env_map.get("AGY_VOICE_UI_PORT"):
         try:
             merged.setdefault("ui", {})["port"] = int(env_map["AGY_VOICE_UI_PORT"].strip())
         except ValueError:
             pass
+    if env_map.get("AGY_VOICE_AUTO_OPEN_BROWSER"):
+        merged.setdefault("ui", {})["auto_open_browser"] = _parse_bool(
+            env_map["AGY_VOICE_AUTO_OPEN_BROWSER"]
+        )
 
     raw_paths = merged["paths"]
     uv_cache_raw = str(raw_paths.get("uv_cache_dir", "") or "").strip()
@@ -766,3 +774,23 @@ def save_local_config_updates(local_path: Path, patch: dict[str, Any]) -> dict[s
     tmp_path.write_text(serialized, encoding="utf-8")
     os.replace(tmp_path, local_path)
     return merged
+
+
+def reset_local_config_editable_fields(local_path: Path) -> dict[str, Any]:
+    """Reset editable preferences in config.local.json while preserving local `paths`."""
+    existing: dict[str, Any] = {}
+    if local_path.is_file():
+        existing = _load_json_file(local_path)
+
+    preserved: dict[str, Any] = {}
+    if isinstance(existing.get("paths"), dict):
+        preserved["paths"] = copy.deepcopy(existing["paths"])
+
+    serialized = json.dumps(preserved, indent=2, ensure_ascii=False) + "\n"
+    json.loads(serialized)
+
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = local_path.with_name(f"{local_path.name}.tmp.{os.getpid()}")
+    tmp_path.write_text(serialized, encoding="utf-8")
+    os.replace(tmp_path, local_path)
+    return preserved
