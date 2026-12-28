@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import wave
 import webbrowser
@@ -1166,6 +1167,8 @@ class VoiceChatbotController:
                 "session_id": sid,
                 "original_text": raw_transcript,
                 "actions": actions,
+                "handoff_prompt": str(getattr(route_res, "handoff_prompt", "") or ""),
+                "desktop_context": getattr(route_res, "desktop_context", None),
                 "reason": reason,
                 "confidence": confidence,
             }
@@ -1212,20 +1215,19 @@ class VoiceChatbotController:
                 self.broadcast({"type": "chat_message", "session_id": sid, "message": sys_msg})
                 self.on_pilot_status("IDLE", f"Desktop: {res.summary[:56]}")
                 return {"resolved": True, "choice": "run", "summary": res.summary}
-            ctx = (
-                self.pilot.desktop_commander.route(
+            handoff_prompt = str(pending.get("handoff_prompt") or "").strip() or original_text
+            ctx = pending.get("desktop_context")
+            if ctx is None and hasattr(self.pilot, "desktop_commander"):
+                ctx = self.pilot.desktop_commander.route(
                     original_text,
                     game_blocklist=self.config.dispatcher.game_blocklist,
                     workspace_dir=self._effective_workspace_dir(),
                     mcp_enabled=self.mcp_enabled,
                     execute_fast=False,
                 ).desktop_context
-                if hasattr(self.pilot, "desktop_commander")
-                else None
-            )
             self.handle_gui_handoff(
                 raw_transcript=original_text,
-                handoff_prompt=original_text,
+                handoff_prompt=handoff_prompt,
                 desktop_context=ctx,
                 session_id=sid,
                 skip_user_msg=True,
@@ -1475,6 +1477,28 @@ class VoiceChatbotController:
             logger.warning("Screen capture failed for voice vision request: %s", exc)
             self.broadcast({"type": "toast", "message": f"Screen capture failed: {exc}"})
 
+        # If the vision request ALSO asks for an on-screen gesture/GUI action, hand off to Antigravity + windows-mcp
+        if hasattr(self.pilot, "desktop_commander") and (
+            self.pilot.desktop_commander.config.enabled
+            and self.pilot.desktop_commander.is_gui_automation_request(raw_transcript)
+        ):
+            route_res = self.pilot.desktop_commander.route(
+                raw_transcript,
+                game_blocklist=self.config.dispatcher.game_blocklist,
+                workspace_dir=self._effective_workspace_dir(),
+                mcp_enabled=self.mcp_enabled,
+                execute_fast=False,
+            )
+            handoff_prompt = route_res.handoff_prompt or raw_transcript
+            handoff_prompt = self._append_screenshot_paths(handoff_prompt, image_ids)
+            return self.handle_gui_handoff(
+                raw_transcript=raw_transcript,
+                handoff_prompt=handoff_prompt,
+                desktop_context=route_res.desktop_context,
+                session_id=sid,
+                source=source,
+            )
+
         return self.send_user_message_async(
             session_id=sid,
             content=raw_transcript,
@@ -1484,6 +1508,34 @@ class VoiceChatbotController:
             image_ids=image_ids,
             skip_router=True,
         )
+
+    def _append_screenshot_paths(self, prompt: str, image_ids: list[str] | None) -> str:
+        if not image_ids:
+            return prompt
+        resolved_paths: list[str] = []
+        for cid in image_ids:
+            try:
+                found = find_vision_capture_file(self.captures_dir(), cid)
+                if found is not None:
+                    resolved_paths.append(str(found))
+            except ValueError:
+                pass
+        if not resolved_paths:
+            return prompt
+        return (
+            f"{prompt}\n\n[Attached screenshot file(s) for inspection: {', '.join(resolved_paths)}]"
+        )
+
+    def _build_antigravity_prompt(
+        self,
+        content: str,
+        image_ids: list[str] | None = None,
+    ) -> str:
+        ag_prompt = content
+        mem_block = self._memory_block_for_query(content)
+        if mem_block:
+            ag_prompt = f"[{mem_block}]\n\n{ag_prompt}"
+        return self._append_screenshot_paths(ag_prompt, image_ids)
 
     def _memory_block_for_query(self, query_text: str) -> str:
         """Return compact Companion Memory block (<= max_context_chars) when enabled."""
@@ -1968,7 +2020,7 @@ class VoiceChatbotController:
         self.broadcast({"type": "chat_message", "session_id": session_id, "message": ws_user_msg})
         self.broadcast({"type": "session_updated", "session": self.store.get_session(session_id)})
 
-        # Support slash-prefixed Desktop Commander commands or autonomous GUI handoff requests
+        # Support slash-prefixed & natural-language Desktop Commander commands or autonomous GUI handoffs
         if not skip_router and hasattr(self.pilot, "desktop_commander"):
             if content.lstrip().startswith("/"):
                 threading.Thread(
@@ -1979,20 +2031,45 @@ class VoiceChatbotController:
                 ).start()
                 return user_msg
 
-            if chosen_engine == "antigravity" and self.pilot.desktop_commander.config.enabled:
+            if self.pilot.desktop_commander.config.enabled:
+                if (
+                    not attached_ids
+                    and self.pilot.desktop_commander.parse_deterministic(content) is not None
+                ):
+                    threading.Thread(
+                        target=self._run_slash_desktop_command,
+                        args=(session_id, content, chosen_engine, model or self.active_model),
+                        name="agy-desktop-cmd",
+                        daemon=True,
+                    ).start()
+                    return user_msg
+
                 if self.pilot.desktop_commander.is_gui_automation_request(content):
                     route_res = self.pilot.desktop_commander.route(
                         content,
                         game_blocklist=self.config.dispatcher.game_blocklist,
                         workspace_dir=self._effective_workspace_dir(),
                         mcp_enabled=self.mcp_enabled,
+                        execute_fast=False,
                     )
+                    if route_res.route == "confirm_required":
+                        self.request_action_confirmation(
+                            raw_transcript=content,
+                            route_res=route_res,
+                            session_id=session_id,
+                            source=source,
+                            skip_user_msg=True,
+                        )
+                        return user_msg
                     if route_res.route == "gui_handoff":
+                        gui_prompt = self._append_screenshot_paths(
+                            route_res.handoff_prompt, attached_ids
+                        )
                         threading.Thread(
                             target=self.handle_gui_handoff,
                             kwargs={
                                 "raw_transcript": content,
-                                "handoff_prompt": route_res.handoff_prompt,
+                                "handoff_prompt": gui_prompt,
                                 "desktop_context": route_res.desktop_context,
                                 "session_id": session_id,
                                 "source": source,
@@ -2004,24 +2081,7 @@ class VoiceChatbotController:
                         return user_msg
 
         if chosen_engine == "antigravity":
-            ag_prompt = content
-            mem_block = self._memory_block_for_query(content)
-            if mem_block:
-                ag_prompt = f"[{mem_block}]\n\n{ag_prompt}"
-            if attached_ids:
-                resolved_paths: list[str] = []
-                for cid in attached_ids:
-                    try:
-                        found = find_vision_capture_file(self.captures_dir(), cid)
-                        if found is not None:
-                            resolved_paths.append(str(found))
-                    except ValueError:
-                        pass
-                if resolved_paths:
-                    ag_prompt = (
-                        f"{content}\n\n"
-                        f"[Attached screenshot file(s) for inspection: {', '.join(resolved_paths)}]"
-                    )
+            ag_prompt = self._build_antigravity_prompt(content, attached_ids)
             if self._should_use_antigravity_cli():
                 threading.Thread(
                     target=self._run_antigravity_cli_stream,
@@ -2139,6 +2199,7 @@ class VoiceChatbotController:
                 prompt=content,
                 workspace_dir=workspace,
                 cancel_event=cancel_event,
+                auto_mode=is_gui_handoff,
             ):
                 if cancel_event.is_set():
                     break
@@ -2303,6 +2364,7 @@ class VoiceChatbotController:
         sentence_buf = SentenceStreamBuffer()
         collected: list[str] = []
         error_text: str | None = None
+        lm_unreachable = False
         first_token_ms = 0.0
 
         try:
@@ -2332,11 +2394,79 @@ class VoiceChatbotController:
                 if self.auto_read_tts and tts_gen >= 0:
                     for completed in sentence_buf.push(token):
                         self.progressive_tts.enqueue(tts_gen, completed)
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as exc:
+            error_text = f"LM Studio error: {exc}"
+            if not collected and not cancel_event.is_set():
+                lm_unreachable = True
+            logger.warning("LM Studio unreachable (%s) — checking Antigravity fallback", exc)
         except Exception as exc:
             error_text = f"LM Studio error: {exc}"
             logger.warning("LM Studio stream failed: %s", exc)
         finally:
             self._finish_generation(cancel_event)
+
+        # Seamless auto-failover to Antigravity when Local AI (LM Studio) is not running
+        if lm_unreachable:
+            clean_query = re.sub(
+                r"\n*!\[screenshot\]\(/api/vision/[^)]+\)", "", latest_query
+            ).strip()
+            self.broadcast(
+                {
+                    "type": "toast",
+                    "message": "Local AI (LM Studio) offline — auto-routing directly to Antigravity",
+                }
+            )
+            fallback_msg = self.store.add_message(
+                session_id=session_id,
+                role="system",
+                content="Local AI (LM Studio) is offline — automatically routing directly to Antigravity.",
+                source="antigravity_fallback",
+            )
+            self.broadcast(
+                {"type": "chat_message", "session_id": session_id, "message": fallback_msg}
+            )
+            self.broadcast(
+                {
+                    "type": "chat_stream_done",
+                    "session_id": session_id,
+                    "message": None,
+                    "cancelled": False,
+                    "error": None,
+                }
+            )
+
+            # Check if this is an on-screen gesture / GUI task -> hand off with windows-mcp snapshot
+            if (
+                clean_query
+                and hasattr(self.pilot, "desktop_commander")
+                and self.pilot.desktop_commander.config.enabled
+                and self.pilot.desktop_commander.is_gui_automation_request(clean_query)
+            ):
+                route_res = self.pilot.desktop_commander.route(
+                    clean_query,
+                    game_blocklist=self.config.dispatcher.game_blocklist,
+                    workspace_dir=self._effective_workspace_dir(),
+                    mcp_enabled=self.mcp_enabled,
+                    execute_fast=False,
+                )
+                gui_prompt = self._append_screenshot_paths(
+                    route_res.handoff_prompt or clean_query, image_ids
+                )
+                self.handle_gui_handoff(
+                    raw_transcript=clean_query,
+                    handoff_prompt=gui_prompt,
+                    desktop_context=route_res.desktop_context,
+                    session_id=session_id,
+                    skip_user_msg=True,
+                )
+                return
+
+            ag_prompt = self._build_antigravity_prompt(clean_query or latest_query, image_ids)
+            if self._should_use_antigravity_cli():
+                self._run_antigravity_cli_stream(session_id, ag_prompt, False)
+            else:
+                self._run_antigravity_bridge(session_id, ag_prompt, False)
+            return
 
         if self.auto_read_tts and tts_gen >= 0 and not cancel_event.is_set():
             tail = sentence_buf.flush()
@@ -2678,7 +2808,11 @@ def create_app(controller: VoiceChatbotController) -> FastAPI:
             media_type = "text/css; charset=utf-8"
         elif asset.suffix == ".js":
             media_type = "application/javascript; charset=utf-8"
-        return FileResponse(asset, media_type=media_type)
+        return FileResponse(
+            asset,
+            media_type=media_type,
+            headers={"Cache-Control": "no-cache"},
+        )
 
     # ---- Authenticated State, Models, Prompts & Logs ----
 

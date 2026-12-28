@@ -6,6 +6,7 @@ import argparse
 import logging
 import logging.handlers
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -790,6 +791,7 @@ def _run_desktop_chatbot_app(
         port=port,
         log_level="warning",
         access_log=False,
+        log_config=None,
     )
     server = uvicorn.Server(uv_config)
     server_ref["server"] = server
@@ -857,7 +859,16 @@ def _run_desktop_chatbot_app(
     return 0
 
 
+def _ensure_non_null_stdio() -> None:
+    """Redirect None stdio streams (e.g. under pythonw.exe) to os.devnull."""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+
+
 def main(argv: list[str] | None = None) -> int:
+    _ensure_non_null_stdio()
     ensure_utf8_stdio()
     args = build_arg_parser().parse_args(argv)
 

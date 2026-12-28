@@ -91,7 +91,7 @@
   },
   "post_process": {
     "enabled": false,
-    "base_url": "http://localhost:1234/v1",
+    "base_url": "http://127.0.0.1:1234/v1",
     "model": "qwen/qwen3-14b",
     "mode": "clean",
     "timeout_sec": 0.8,
@@ -118,6 +118,7 @@
     "enabled": true,
     "use_llm_intent_parser": true,
     "scan_start_menu": true,
+    "confirm_destructive_only": true,
     "apps": {
       "vscode": "code",
       "chrome": "chrome",

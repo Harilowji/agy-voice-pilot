@@ -298,16 +298,31 @@ def terminate_windows_mcp_processes(
     return terminated_pids
 
 
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+_PRIVATE_USER32: Any | None = None
+
+
+def _get_private_user32() -> Any:
+    """Return a module-private user32 WinDLL isolated from shared ctypes.windll mutations."""
+    global _PRIVATE_USER32
+    if _PRIVATE_USER32 is None:
+        dll = ctypes.WinDLL("user32", use_last_error=True)
+        dll.GetCursorPos.argtypes = [ctypes.POINTER(_POINT)]
+        dll.GetCursorPos.restype = ctypes.c_int
+        _PRIVATE_USER32 = dll
+    return _PRIVATE_USER32
+
+
 def get_cursor_position() -> tuple[int, int]:
-    """Read current Windows screen cursor coordinates via Win32 GetCursorPos."""
+    """Read current Windows screen cursor coordinates via a private Win32 user32 handle."""
     if sys.platform != "win32":
         return (9999, 9999)
 
-    class _POINT(ctypes.Structure):
-        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
-
     pt = _POINT()
-    if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+    if _get_private_user32().GetCursorPos(ctypes.byref(pt)):
         return int(pt.x), int(pt.y)
     return (9999, 9999)
 

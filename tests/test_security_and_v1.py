@@ -6,6 +6,7 @@ import json
 import os
 import struct
 import time
+import urllib.error
 import urllib.request
 import wave
 from io import BytesIO
@@ -15,8 +16,14 @@ from typing import Any
 import numpy as np
 from fastapi.testclient import TestClient
 
+from agy_voice_pilot.antigravity_runner import (
+    AntigravityCliRunner,
+    build_cli_command,
+    detect_antigravity_cli,
+)
 from agy_voice_pilot.chat_store import ChatStore
-from agy_voice_pilot.config import VoiceMacrosConfig, load_config
+from agy_voice_pilot.config import DesktopCommanderConfig, VoiceMacrosConfig, load_config
+from agy_voice_pilot.desktop_commander import DesktopCommander
 from agy_voice_pilot.dispatcher import WindowInfo
 from agy_voice_pilot.main import VoicePilotApp
 from agy_voice_pilot.memory_store import MemoryStore
@@ -473,6 +480,170 @@ def test_audio_replay_ring_buffer_eviction_cap_and_api_endpoint(
 
         assert client.get("/api/audio/replay/nonexistent_id", headers=headers).status_code == 404
         assert client.get("/api/audio/replay/..%2Fbad", headers=headers).status_code in {400, 404}
+
+    controller.shutdown()
+    store.close()
+
+
+def test_screen_gestures_and_lm_studio_offline_auto_failover_to_antigravity(
+    repo_root: Path, tmp_path: Path
+) -> None:
+    # 1. On-screen gestures route deterministically to Antigravity + windows-mcp WITHOUT Local AI
+    commander = DesktopCommander(
+        config=DesktopCommanderConfig(
+            enabled=True,
+            use_llm_intent_parser=False,
+            scan_start_menu=False,
+        ),
+        enum_windows_fn=lambda: [
+            WindowInfo(pid=20, process_name="chrome.exe", title="Docs - Chrome", hwnd=20)
+        ],
+        get_window_fn=lambda: WindowInfo(
+            pid=20, process_name="chrome.exe", title="Docs - Chrome", hwnd=20
+        ),
+    )
+    for gesture in (
+        "cuộn xuống giúp tôi",
+        "bấm vào nút lưu",
+        "nhấn chuột phải vào màn hình",
+        "di chuột sang góc trên bên phải",
+        "scroll down",
+        "double click on the folder",
+    ):
+        decision = commander.route(gesture, mcp_enabled=True, execute_fast=False)
+        assert decision.tier == "gui_handoff", f"{gesture!r} routed to {decision.tier}"
+        assert "windows-mcp" in decision.handoff_prompt
+        assert "Click" in decision.handoff_prompt and "Scroll" in decision.handoff_prompt
+
+    # Coding questions mentioning scroll/click MUST NOT be hijacked
+    for coding in (
+        "viết script scroll down bằng Playwright",
+        "giải thích click event trong JavaScript",
+    ):
+        assert commander.route(coding, execute_fast=False).tier == "chat"
+
+    # 2. build_cli_command passes --mode auto for GUI handoffs
+    cli_info = detect_antigravity_cli(
+        which_fn=lambda name: r"C:\bin\agy.exe" if name == "agy" else None
+    )
+    assert cli_info is not None
+    auto_cmd = build_cli_command(
+        cli_info, prompt="Scroll down", workspace_dir=tmp_path, auto_mode=True
+    )
+    assert "--mode" in auto_cmd and "auto" in auto_cmd
+    assert "--settings" in auto_cmd
+    assert "--dangerously-skip-permissions" not in auto_cmd
+    settings_val = auto_cmd[auto_cmd.index("--settings") + 1]
+    assert "mcp(windows-mcp)" in settings_val
+
+    # 3. Offline LM Studio (URLError) auto-fails over directly to Antigravity CLI, preserving memory & screenshots
+    cli_invocations: list[list[str]] = []
+
+    class _FakePipe:
+        def __init__(self, lines: list[str]) -> None:
+            self._lines = list(lines)
+
+        def readline(self) -> str:
+            return self._lines.pop(0) if self._lines else ""
+
+        def close(self) -> None:
+            self._lines.clear()
+
+    class _FakeProc:
+        def __init__(self, reply: str) -> None:
+            self.pid = 7777
+            self.stdout = _FakePipe([reply])
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return 0
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> _FakeProc:
+        del kwargs
+        cli_invocations.append(list(cmd))
+        return _FakeProc("Antigravity executed cleanly!\n")
+
+    def _offline_lm_opener(req: urllib.request.Request, timeout: float) -> Any:
+        del req, timeout
+        raise urllib.error.URLError(ConnectionRefusedError(10061, "Connection refused"))
+
+    runner = AntigravityCliRunner(
+        which_fn=lambda name: r"C:\bin\agy.exe" if name == "agy" else None,
+        popen_fn=_fake_popen,
+        kill_tree_fn=lambda proc: [proc.pid],
+    )
+    client, controller, store, _local_cfg, token = _build_v1_stack(
+        repo_root, tmp_path / "failover", llm_opener_fn=_offline_lm_opener
+    )
+    controller.antigravity_runner = runner
+    controller.antigravity_mode = "cli"
+    headers = {"X-Agy-Token": token}
+
+    with client:
+        # Save a pinned memory + upload a screenshot
+        client.post(
+            "/api/memories",
+            headers=headers,
+            json={"content": "Prefer concise Vietnamese", "category": "preference", "pinned": True},
+        )
+        cid = client.post(
+            "/api/vision/upload", headers=headers, content=_make_sample_png(8, 8)
+        ).json()["capture_id"]
+
+        # Create an LM Studio session (while LM Studio is offline!)
+        sess = client.post(
+            "/api/sessions",
+            headers=headers,
+            json={"title": "Offline LM Failover", "mode": "lm_studio"},
+        ).json()["session"]
+
+        # Case A: Normal vision prompt while LM Studio offline -> auto-fails over to Antigravity CLI
+        client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            headers=headers,
+            json={
+                "content": "Mô tả ảnh này giúp mình",
+                "engine": "lm_studio",
+                "image_ids": [cid],
+            },
+        )
+        deadline = time.monotonic() + 3.0
+        while len(cli_invocations) < 1 and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+        assert len(cli_invocations) == 1
+        prompt_a = cli_invocations[0][2]
+        assert "Prefer concise Vietnamese" in prompt_a
+        assert "Attached screenshot file(s)" in prompt_a
+
+        # Case B: On-screen gesture in an LM Studio session -> routes straight to Antigravity + windows-mcp (--mode auto)
+        client.post(
+            f"/api/sessions/{sess['id']}/messages",
+            headers=headers,
+            json={"content": "cuộn xuống giúp tôi", "engine": "lm_studio"},
+        )
+        deadline = time.monotonic() + 3.0
+        while len(cli_invocations) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+        assert len(cli_invocations) == 2
+        cmd_b = cli_invocations[1]
+        assert "--mode" in cmd_b and "auto" in cmd_b
+        assert "windows-mcp" in cmd_b[2]
+
+        # Wait briefly for DB write and confirm NO dead "LM Studio error" message was saved
+        time.sleep(0.15)
+        msgs = client.get(f"/api/sessions/{sess['id']}/messages", headers=headers).json()[
+            "messages"
+        ]
+        assert not any("LM Studio error:" in m["content"] for m in msgs)
+        assert any(m["source"] == "antigravity_cli:agy" for m in msgs)
 
     controller.shutdown()
     store.close()

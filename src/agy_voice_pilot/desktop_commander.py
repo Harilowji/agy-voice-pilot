@@ -232,6 +232,13 @@ _CODING_HINTS: tuple[str, ...] = (
     "write script",
     "write a script",
     "write code",
+    "powershell",
+    "viết dòng",
+    "đừng mở",
+    "đừng chạy",
+    "don't open",
+    "don t open",
+    "do not open",
     "403",
     "404",
     "500",
@@ -344,6 +351,13 @@ _DESTRUCTIVE_CONFIRM_PHRASES: tuple[str, ...] = (
     "restart computer",
     "tắt máy tính",
     "shutdown computer",
+)
+
+_EXTERNAL_SEND_RE = re.compile(
+    r"(?:(?<!tin\s)\bnhắn\b|\bgửi\s+tin\b|\bđăng\s+(?:bài|lên)\b|\bbình\s+luận\b|"
+    r"\btrả\s+lời\s+tin\b|\bsend\s+(?:a\s+)?message\b|\bpost\s+(?:a\s+)?message\b|"
+    r"\bpost\s+to\b|\breply\s+to\s+message\b)",
+    re.IGNORECASE,
 )
 
 _DESKTOP_CUES: tuple[str, ...] = (
@@ -535,6 +549,52 @@ _COMMON_PATH_APPS: dict[str, str] = {
     "steam": "steam",
     "vlc": "vlc",
 }
+
+_GUI_GESTURE_PHRASES: tuple[str, ...] = (
+    "bấm vào",
+    "nhấn vào",
+    "click vào",
+    "nhấp vào",
+    "nhấp đúp",
+    "kích đúp",
+    "chuột phải",
+    "chuột trái",
+    "cuộn xuống",
+    "cuộn lên",
+    "lướt xuống",
+    "lướt lên",
+    "kéo thả",
+    "di chuột",
+    "đưa chuột",
+    "rê chuột",
+    "gõ chữ",
+    "gõ vào",
+    "nhập vào",
+    "điền vào",
+    "bấm nút",
+    "nhấn nút",
+    "bấm phím",
+    "nhấn phím",
+    "tổ hợp phím",
+    "cử chỉ trên màn hình",
+    "thao tác trên màn hình",
+    "tương tác trên màn hình",
+    "click on",
+    "double click",
+    "right click",
+    "scroll down",
+    "scroll up",
+    "drag and drop",
+    "move mouse",
+    "move cursor",
+    "hover over",
+    "type into",
+    "press key",
+    "press enter",
+    "press tab",
+    "screen gesture",
+    "on-screen gesture",
+)
 
 _GUI_DIRECT_NAV_PHRASES: tuple[str, ...] = (
     "vào discord",
@@ -986,9 +1046,9 @@ def format_gui_handoff_prompt(
         "Visible Desktop Windows:\n"
         f"{windows_block}\n\n"
         "Execution Directives:\n"
-        "1. Use `windows-mcp` tools to complete the user's Windows GUI task step by step.\n"
+        "1. Use `windows-mcp` tools (`Snapshot`, `Click`, `Move`, `Scroll`, `Type`, `Shortcut`, `App`) to execute the user's on-screen mouse/keyboard gestures and GUI steps directly on the Windows desktop.\n"
         f"2. STRICT SAFETY: NEVER inject clicks or keystrokes into anti-cheat games ({blocked_sample}); launching a game shortcut/executable only is allowed.\n"
-        "3. Ask confirmation before deleting data, sending external messages/posts, or changing security settings. Stop immediately if cancelled.\n"
+        "3. HARD SAFETY GATE: NEVER send external messages/chat/posts, delete data, or change security settings without explicit user confirmation first — STOP before pressing Send/Enter and reply asking the user to confirm. Stop immediately if cancelled.\n"
         "4. Reply with a concise 1-2 sentence spoken summary once finished.\n\n"
         f"User Request: {user_request.strip()}"
     )
@@ -1551,6 +1611,10 @@ class DesktopCommander:
         if self._is_coding_or_analytical_prompt(norm):
             return False
 
+        # Direct on-screen mouse/keyboard gestures (scroll, click, drag, move mouse, type, press key)
+        if any(phrase in norm for phrase in _GUI_GESTURE_PHRASES):
+            return True
+
         # Pure compound launch+media commands (e.g. "mở valorant rồi tắt tiếng nhạc") stay on local multi-intent
         padded = f" {norm} "
         if any(phrase in norm for phrase in _GUI_DIRECT_NAV_PHRASES):
@@ -1603,10 +1667,15 @@ class DesktopCommander:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        opener = self._llm_opener_fn or urllib.request.urlopen
+        opener = self._llm_opener_fn
         timeout = max(0.2, float(self.config.llm_timeout_sec))
         try:
-            with opener(req, timeout) as resp:
+            ctx = (
+                urllib.request.urlopen(req, timeout=timeout)
+                if opener is None or opener is urllib.request.urlopen
+                else opener(req, timeout)
+            )
+            with ctx as resp:
                 raw_bytes = resp.read()
             parsed = json.loads(raw_bytes.decode("utf-8", errors="replace"))
             content = str(parsed["choices"][0]["message"]["content"] or "").strip()
@@ -1622,6 +1691,8 @@ class DesktopCommander:
     def _requires_confirmation(self, actions: list[DesktopAction]) -> str | None:
         if any(a.action in DESTRUCTIVE_ACTIONS for a in actions):
             return "destructive_action"
+        if not self.config.confirm_destructive_only:
+            return "confirm_all_actions"
         window_ops = sum(
             1 for a in actions if a.action in {"window_layout", "focus_window", "close_window"}
         )
@@ -1723,6 +1794,16 @@ class DesktopCommander:
                 mcp_enabled=mcp_enabled,
             )
             prompt = format_gui_handoff_prompt(cleaned, ctx, game_blocklist=game_blocklist)
+            if _EXTERNAL_SEND_RE.search(norm):
+                return DesktopRouteResult(
+                    route="confirm_required",
+                    original_text=transcript,
+                    handoff_prompt=prompt,
+                    desktop_context=ctx,
+                    confidence=0.86,
+                    actions=[],
+                    reason="external_message_send",
+                )
             return DesktopRouteResult(
                 route="gui_handoff",
                 original_text=transcript,
@@ -1806,11 +1887,16 @@ class DesktopCommander:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        opener = self._llm_opener_fn or urllib.request.urlopen
+        opener = self._llm_opener_fn
         timeout = max(0.2, float(self.config.llm_timeout_sec))
 
         try:
-            with opener(req, timeout) as resp:
+            ctx = (
+                urllib.request.urlopen(req, timeout=timeout)
+                if opener is None or opener is urllib.request.urlopen
+                else opener(req, timeout)
+            )
+            with ctx as resp:
                 raw_bytes = resp.read()
             parsed_resp = json.loads(raw_bytes.decode("utf-8", errors="replace"))
             content = str(parsed_resp["choices"][0]["message"]["content"] or "").strip()

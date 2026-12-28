@@ -121,7 +121,7 @@ DEFAULT_CONFIG_DICT: dict[str, Any] = {
     },
     "post_process": {
         "enabled": False,
-        "base_url": "http://localhost:1234/v1",
+        "base_url": "http://127.0.0.1:1234/v1",
         "model": "qwen/qwen3-14b",
         "mode": "clean",
         "timeout_sec": 0.8,
@@ -148,6 +148,7 @@ DEFAULT_CONFIG_DICT: dict[str, Any] = {
         "enabled": True,
         "use_llm_intent_parser": True,
         "scan_start_menu": True,
+        "confirm_destructive_only": True,
         "llm_timeout_sec": 0.8,
         "close_window_countdown_sec": 1.5,
         "apps": {
@@ -279,7 +280,7 @@ class HudConfig:
 @dataclass
 class PostProcessConfig:
     enabled: bool = False
-    base_url: str = "http://localhost:1234/v1"
+    base_url: str = "http://127.0.0.1:1234/v1"
     model: str = "qwen/qwen3-14b"
     mode: str = "clean"
     timeout_sec: float = 0.8
@@ -300,6 +301,7 @@ class DesktopCommanderConfig:
     enabled: bool = True
     use_llm_intent_parser: bool = True
     scan_start_menu: bool = True
+    confirm_destructive_only: bool = True
     llm_timeout_sec: float = 0.8
     close_window_countdown_sec: float = 1.5
     apps: dict[str, str] = field(default_factory=dict)
@@ -580,7 +582,14 @@ _SAFE_EDITABLE_FIELDS: dict[str, set[str]] = {
     },
     "hotkeys": {"push_to_talk", "emergency_stop", "read_clipboard"},
     "voice_macros": {"enabled", "prompts"},
-    "desktop_commander": {"enabled", "use_llm_intent_parser", "scan_start_menu", "apps", "links"},
+    "desktop_commander": {
+        "enabled",
+        "use_llm_intent_parser",
+        "scan_start_menu",
+        "confirm_destructive_only",
+        "apps",
+        "links",
+    },
     "emergency_stop": {"mouse_corner_failsafe", "send_ctrl_c_on_stop", "beep_on_stop"},
     "ui": {
         "port",
@@ -670,6 +679,8 @@ def sanitize_editable_config_patch(patch: dict[str, Any]) -> dict[str, Any]:
                 ):
                     raise ValueError("voice_macros.prompts must be a string-to-string mapping")
                 sec_clean[key] = {k.strip(): v.strip() for k, v in value.items() if k.strip()}
+            elif section == "desktop_commander" and key == "confirm_destructive_only":
+                sec_clean[key] = bool(value)
             elif section == "desktop_commander" and key in {"apps", "links"}:
                 if not isinstance(value, dict) or not all(
                     isinstance(k, str) and isinstance(v, str) for k, v in value.items()

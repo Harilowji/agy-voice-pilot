@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -18,6 +19,10 @@ import psutil
 logger = logging.getLogger(__name__)
 
 _CLI_CANDIDATES: tuple[str, ...] = ("agy", "antigravity", "gemini")
+_WINDOWS_MCP_SESSION_SETTINGS: str = json.dumps(
+    {"permissions": {"allow": ["mcp(windows-mcp)", "mcp(windows-mcp/*)", "mcp(windows-mcp:*)"]}},
+    separators=(",", ":"),
+)
 
 
 @dataclass(frozen=True)
@@ -52,11 +57,23 @@ def build_cli_command(
     cli_info: AntigravityCliInfo,
     prompt: str,
     workspace_dir: Path | None = None,
+    auto_mode: bool = False,
 ) -> list[str]:
     """Construct non-interactive CLI arguments for agy/antigravity/gemini."""
     cmd = [str(cli_info.executable), "-p", prompt]
     if cli_info.name in {"agy", "antigravity"}:
         cmd.extend(["--output-format", "text"])
+        if auto_mode:
+            cmd.extend(
+                [
+                    "--mode",
+                    "auto",
+                    "--print-timeout",
+                    "90s",
+                    "--settings",
+                    _WINDOWS_MCP_SESSION_SETTINGS,
+                ]
+            )
         if workspace_dir is not None and workspace_dir.is_dir():
             cmd.extend(["--add-dir", str(workspace_dir)])
     return cmd
@@ -152,6 +169,7 @@ class AntigravityCliRunner:
         prompt: str,
         workspace_dir: Path | None = None,
         cancel_event: threading.Event | None = None,
+        auto_mode: bool = False,
     ) -> Iterator[str]:
         """Execute `prompt` non-interactively and yield UTF-8 stdout chunks as they arrive."""
         if not self.is_available or self._cli_info is None:
@@ -164,7 +182,12 @@ class AntigravityCliRunner:
         if workspace_dir is not None and workspace_dir.is_dir():
             cwd = str(workspace_dir)
 
-        cmd = build_cli_command(self._cli_info, prompt=prompt, workspace_dir=workspace_dir)
+        cmd = build_cli_command(
+            self._cli_info,
+            prompt=prompt,
+            workspace_dir=workspace_dir,
+            auto_mode=auto_mode,
+        )
         popen_kwargs: dict[str, Any] = {
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,

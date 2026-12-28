@@ -145,7 +145,7 @@ GUI_HANDOFF_CASES: list[tuple[str, str]] = [
     ("vào windows settings bật night light", "gui_handoff"),
     ("vào cài đặt bật bluetooth giúp tôi", "gui_handoff"),
     ("vào chrome mở tab mới tìm kiếm giá card đồ họa", "gui_handoff"),
-    ("trên discord nhắn chào mọi người trong kênh general", "gui_handoff"),
+    ("trên discord chuyển sang kênh announcements đọc thông báo mới nhất", "gui_handoff"),
     ("in windows settings turn on night light", "gui_handoff"),
     ("in discord open channel announcements and read latest message", "gui_handoff"),
     ("vào youtube tìm bài nhạc lofi chill", "gui_handoff"),
@@ -174,6 +174,7 @@ CONFIRM_REQUIRED_CASES: list[str] = [
     "lock screen",
     "đóng tất cả cửa sổ",
     "xóa lịch sử trình duyệt",
+    "trên discord nhắn chào mọi người trong kênh general",
 ]
 
 HALLUCINATION_AND_ESTOP_CASES: list[tuple[str, str, dict[str, Any]]] = [

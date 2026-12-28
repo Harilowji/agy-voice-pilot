@@ -206,7 +206,13 @@
       let detail = resp.statusText;
       try {
         const err = await resp.json();
-        detail = err.detail || detail;
+        if (typeof err.detail === "string") {
+          detail = err.detail;
+        } else if (Array.isArray(err.detail)) {
+          detail = err.detail.map((e) => e.msg || JSON.stringify(e)).join("; ");
+        } else if (err.detail) {
+          detail = JSON.stringify(err.detail);
+        }
       } catch (_) {}
       throw new Error(`${resp.status}: ${detail}`);
     }
@@ -525,9 +531,9 @@
     try {
       const data = await apiFetch("/api/workspace/profile", {
         method: "POST",
-        body: JSON.stringify({ name }),
+        body: JSON.stringify({ profile: name }),
       });
-      state.activeWorkspaceProfile = data.active_workspace_profile || name;
+      state.activeWorkspaceProfile = data.profile || data.active_workspace_profile || name;
       renderWorkspaceProfiles();
       showToast(`Workspace -> ${state.activeWorkspaceProfile}`);
     } catch (err) {
