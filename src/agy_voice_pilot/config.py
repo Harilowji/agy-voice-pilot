@@ -71,7 +71,7 @@ class AppConfig:
     tts: TtsConfig = field(default_factory=TtsConfig)
     toggle_hotkey: str = "alt+space"
     ptt_hotkey: str = "f9"
-    default_computer_use: bool = True
+    default_computer_use: bool = False
 
     @property
     def active_voice(self) -> str:
@@ -238,7 +238,7 @@ def load_config(
     elif "default_computer_use" in merged:
         default_computer_use = _parse_bool(merged["default_computer_use"])
     else:
-        default_computer_use = True
+        default_computer_use = False
 
     cfg = AppConfig(
         project_root=root,

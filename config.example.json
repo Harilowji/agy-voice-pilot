@@ -5,7 +5,7 @@
   "whisper_model_dir": "./.runtime/models",
   "toggle_hotkey": "alt+space",
   "ptt_hotkey": "f9",
-  "default_computer_use": true,
+  "default_computer_use": false,
   "stt": {
     "model_size": "small",
     "device": "auto",

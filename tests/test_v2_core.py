@@ -20,6 +20,7 @@ from agy_voice_pilot.antigravity_client import (
 )
 from agy_voice_pilot.config import load_config
 from agy_voice_pilot.main import _parse_win32_hotkey, ensure_pythonw_safe_stdio
+from agy_voice_pilot.quick_launch import FastAppLauncher
 from agy_voice_pilot.stt_tts import (
     AudioRecorder,
     TTSEngine,
@@ -78,7 +79,7 @@ def test_config_backward_compat_with_v1_local_json(tmp_path: Path) -> None:
     assert cfg.workspace_dir == tmp_path / "ws"
     assert cfg.toggle_hotkey == "alt+space"
     assert cfg.ptt_hotkey == "f8"
-    assert cfg.default_computer_use is True
+    assert cfg.default_computer_use is False
     assert cfg.tts.enabled is False
 
 
@@ -321,6 +322,7 @@ def test_headless_pyside6_pill_smoke(tmp_path: Path) -> None:
         stt=WhisperSTTEngine(cfg),
         tts=TTSEngine(cfg),
         recorder=AudioRecorder(),
+        launcher=FastAppLauncher(search_dirs=[tmp_path], launch_fn=lambda _t: None),
     )
     try:
         # Frameless, translucent, always-on-top flags
@@ -336,15 +338,12 @@ def test_headless_pyside6_pill_smoke(tmp_path: Path) -> None:
         assert bar_layout.itemAt(1).widget() is pill.prompt_input
         assert bar_layout.itemAt(2).widget() is pill.wave_button
 
-        # Compact response card & chip tray hidden initially
+        # Compact response card & chip tray hidden initially; /computer-use OFF by default
         assert pill.response_card.isVisible() is False
         assert pill.chip_tray.isVisible() is False
+        assert pill.computer_use_enabled is False
 
         # Toggle /computer-use syncs pill button & tray menu action
-        pill.set_computer_use(False)
-        assert pill.computer_use_enabled is False
-        assert pill.cu_button.isChecked() is False
-        assert pill.cu_action.isChecked() is False
         pill.toggle_computer_use()
         assert pill.computer_use_enabled is True
         assert pill.cu_button.isChecked() is True
@@ -367,10 +366,11 @@ def test_headless_pyside6_pill_smoke(tmp_path: Path) -> None:
         assert len(pill.attachments) == 1
 
         # Submit prompt in dry-run mode and wait for streamed output in response card
-        pill.prompt_input.setText("Open calculator")
+        pill.prompt_input.setText("Summarize this screenshot")
         assert pill.submit_prompt() is True
         assert pill.response_card.isVisibleTo(pill) is True
         assert pill.attachments == []
+        assert pill.status_label.text().startswith("Working (/computer-use)...")
 
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
@@ -384,9 +384,106 @@ def test_headless_pyside6_pill_smoke(tmp_path: Path) -> None:
 
         output = pill.response_text.toPlainText()
         assert "[DRY-RUN Antigravity (computer-use" in output
-        assert "/computer-use Open calculator" in output
+        assert "/computer-use Summarize this screenshot" in output
         assert saved_png.name in output
+        assert pill.status_label.text() == "Done"
+
+        # Fast App Launcher intercepts single-step open without invoking agy
+        pill.prompt_input.setText("open notepad")
+        assert pill.submit_prompt() is True
+        assert pill.response_text.toPlainText().startswith("Opened Notepad (")
         assert pill.status_label.text() == "Done"
     finally:
         pill.shutdown()
         app.processEvents()
+
+
+def test_fast_app_launcher_instant_and_exclusions(tmp_path: Path) -> None:
+    """FastAppLauncher launches simple open/bật requests in <50ms and passes complex ones to agy."""
+    (tmp_path / "VALORANT.lnk").write_bytes(b"")
+    (tmp_path / "Discord.lnk").write_bytes(b"")
+    (tmp_path / "Google Chrome.lnk").write_bytes(b"")
+
+    launched: list[str] = []
+    launcher = FastAppLauncher(search_dirs=[tmp_path], launch_fn=launched.append)
+
+    for prompt, expected_name in [
+        ("bật valorant", "VALORANT"),
+        ("mở discord", "Discord"),
+        ("mở chrome", "Google Chrome"),
+        ("open notepad", "Notepad"),
+    ]:
+        hit = launcher.try_launch(prompt)
+        assert hit is not None, f"Expected fast launch for {prompt!r}"
+        name, ms = hit
+        assert name == expected_name
+        assert ms < 50.0
+
+    assert len(launched) == 4
+    assert launched[0].endswith("VALORANT.lnk")
+    assert launched[3] == "notepad.exe"
+
+    # Must strictly pass coding prompts, multi-step commands, and slash commands to agy
+    for pass_through in [
+        "viết code mở valorant",
+        "mở notepad rồi gõ hello",
+        "mở chrome và tìm youtube",
+        "mở discord nhắn bạn tôi",
+        "/cu mở notepad",
+        "tạo script mở chrome",
+    ]:
+        assert launcher.try_launch(pass_through) is None, f"Should pass to agy: {pass_through!r}"
+
+
+def test_cli_non_interactive_flags_and_timeout_message(tmp_path: Path) -> None:
+    """CLI passes --dangerously-skip-permissions and formats print_timeout / non-zero exit cleanly."""
+    cli = AntigravityCliInfo(executable=Path("C:/bin/agy.exe"), name="agy")
+    cmd = build_cli_command(cli, "hello", workspace_dir=tmp_path, computer_use=False)
+    assert "--output-format" in cmd and "text" in cmd
+    assert "--mode" in cmd and "auto" in cmd
+    assert "--dangerously-skip-permissions" in cmd
+    assert "--print-timeout" in cmd
+
+    class _FakeStdout:
+        def __init__(self, lines: list[str]) -> None:
+            self._it = iter(lines)
+
+        def readline(self) -> str:
+            return next(self._it, "")
+
+        def close(self) -> None:
+            pass
+
+    class _FakeProc:
+        pid = 111
+
+        def __init__(self, lines: list[str], rc: int) -> None:
+            self.stdout = _FakeStdout(lines)
+            self._rc = rc
+
+        def poll(self) -> int | None:
+            return self._rc
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return self._rc
+
+    client_to = AntigravityClient(
+        which_fn=lambda n: "C:/bin/agy.exe" if n == "agy" else None,
+        popen_fn=lambda _a, **_kw: _FakeProc(
+            ['AGY_ERROR: {"status":"DEADLINE_EXCEEDED","reason":"print_timeout"}\n'], rc=1
+        ),
+        dry_run=False,
+    )
+    out_to = "".join(client_to.stream_prompt("slow prompt"))
+    assert "[Timeout]" in out_to
+    assert "AGY_ERROR" not in out_to
+
+    client_err = AntigravityClient(
+        which_fn=lambda n: "C:/bin/agy.exe" if n == "agy" else None,
+        popen_fn=lambda _a, **_kw: _FakeProc(["partial\n"], rc=2),
+        dry_run=False,
+    )
+    out_err = "".join(client_err.stream_prompt("bad prompt"))
+    assert "partial" in out_err
+    assert "exited with code 2" in out_err

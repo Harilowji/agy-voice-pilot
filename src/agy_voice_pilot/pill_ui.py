@@ -60,6 +60,7 @@ from PySide6.QtWidgets import (
 
 from .antigravity_client import AntigravityClient
 from .config import AppConfig
+from .quick_launch import FastAppLauncher
 from .stt_tts import AudioRecorder, TTSEngine, WhisperSTTEngine
 
 logger = logging.getLogger(__name__)
@@ -513,6 +514,7 @@ class PillWindow(QWidget):
         tts: TTSEngine,
         recorder: AudioRecorder | None = None,
         on_quit: Callable[[], None] | None = None,
+        launcher: FastAppLauncher | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -523,6 +525,7 @@ class PillWindow(QWidget):
             sample_rate=config.stt.sample_rate,
             input_device=config.stt.input_device,
         )
+        self.launcher = launcher if launcher is not None else FastAppLauncher()
         self._on_quit = on_quit
 
         self._computer_use_enabled = bool(config.default_computer_use)
@@ -530,6 +533,11 @@ class PillWindow(QWidget):
         self._drag_offset: QPoint | None = None
         self._user_moved = False
         self._is_streaming = False
+        self._run_started_at = 0.0
+        self._run_status_prefix = "Working..."
+        self._elapsed_timer = QTimer(self)
+        self._elapsed_timer.setInterval(100)
+        self._elapsed_timer.timeout.connect(self._update_elapsed_status)
         self._cancel_event: threading.Event | None = None
         self._worker_thread: threading.Thread | None = None
         self._stt_thread: threading.Thread | None = None
@@ -916,7 +924,13 @@ class PillWindow(QWidget):
         self._card_anim.setEndValue(CARD_MAX_HEIGHT)
         self._card_anim.start()
 
+    def _update_elapsed_status(self) -> None:
+        if self._is_streaming:
+            elapsed = max(0.0, time.monotonic() - self._run_started_at)
+            self.status_label.setText(f"{self._run_status_prefix} {elapsed:.1f}s")
+
     def _collapse_card(self) -> None:
+        self._elapsed_timer.stop()
         if self._is_streaming:
             self.cancel_active()
         self.tts.stop_immediately()
@@ -938,14 +952,36 @@ class PillWindow(QWidget):
         self.prompt_input.clear()
         self.clear_attachments()
 
+        # Zero-latency Fast App Launcher for simple single-step launch requests
+        if not attached and raw_text:
+            try:
+                launched = self.launcher.try_launch(raw_text)
+            except Exception as exc:
+                logger.warning("FastAppLauncher failed for %r: %s", raw_text, exc)
+                launched = None
+            if launched is not None:
+                app_name, elapsed_ms = launched
+                msg = f"Opened {app_name} ({elapsed_ms:.0f}ms)"
+                self._is_streaming = False
+                self._last_response = msg
+                self.response_text.setPlainText(msg)
+                self.status_label.setText("Done")
+                self.stop_button.setVisible(False)
+                self.copy_button.setText("Copy")
+                self._expand_card()
+                return True
+
         use_cu = self._computer_use_enabled or raw_text.lower().startswith(("/cu", "/computer-use"))
         self._is_streaming = True
         self._last_response = ""
+        self._run_started_at = time.monotonic()
+        self._run_status_prefix = "Working (/computer-use)..." if use_cu else "Working..."
         self.response_text.clear()
-        self.status_label.setText("Running /computer-use..." if use_cu else "Running...")
+        self.status_label.setText(f"{self._run_status_prefix} 0.0s")
         self.stop_button.setVisible(True)
         self.copy_button.setText("Copy")
         self._expand_card()
+        self._elapsed_timer.start()
 
         cancel_ev = threading.Event()
         self._cancel_event = cancel_ev
@@ -979,11 +1015,13 @@ class PillWindow(QWidget):
         self.response_text.ensureCursorVisible()
 
     def _on_stream_finished(self, cancelled: bool) -> None:
+        self._elapsed_timer.stop()
         self._is_streaming = False
         self.stop_button.setVisible(False)
         self.status_label.setText("Stopped" if cancelled else "Done")
 
     def _on_stream_failed(self, error_msg: str) -> None:
+        self._elapsed_timer.stop()
         self._is_streaming = False
         self.stop_button.setVisible(False)
         self.status_label.setText("Error")
@@ -991,6 +1029,7 @@ class PillWindow(QWidget):
             self._append_stream_chunk(f"\n[Error] {error_msg}\n")
 
     def cancel_active(self) -> None:
+        self._elapsed_timer.stop()
         if self.recorder.is_recording:
             self.recorder.abort()
             self.wave_button.set_state("idle")

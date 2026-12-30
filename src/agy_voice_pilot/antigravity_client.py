@@ -112,9 +112,18 @@ def build_cli_command(
     """Construct non-interactive CLI arguments for agy/antigravity/gemini."""
     cmd = [str(cli_info.executable), "-p", prompt]
     if cli_info.name in {"agy", "antigravity"}:
-        cmd.extend(["--output-format", "text"])
-        if computer_use:
-            cmd.extend(["--mode", "auto", "--print-timeout", "120s"])
+        timeout = "120s" if computer_use else "90s"
+        cmd.extend(
+            [
+                "--output-format",
+                "text",
+                "--mode",
+                "auto",
+                "--dangerously-skip-permissions",
+                "--print-timeout",
+                timeout,
+            ]
+        )
         if workspace_dir is not None and workspace_dir.is_dir():
             cmd.extend(["--add-dir", str(workspace_dir)])
     return cmd
@@ -286,6 +295,7 @@ class AntigravityClient:
             self._active_proc = proc
             self._active_cancel = local_cancel
 
+        saw_timeout = False
         try:
             stdout = getattr(proc, "stdout", None)
             if stdout is not None:
@@ -293,15 +303,26 @@ class AntigravityClient:
                     if local_cancel.is_set():
                         self.kill_active()
                         break
-                    if line:
-                        yield line
+                    if not line:
+                        continue
+                    if "print_timeout" in line or "DEADLINE_EXCEEDED" in line:
+                        saw_timeout = True
+                        yield (
+                            "\n[Timeout] Antigravity timed out before finishing. "
+                            "Try a simpler prompt or toggle off /computer-use.\n"
+                        )
+                        continue
+                    yield line
             if local_cancel.is_set():
                 self.kill_active()
             else:
+                rc: int | None = None
                 try:
-                    proc.wait(timeout=5.0)
+                    rc = proc.wait(timeout=5.0)
                 except Exception:
                     self.kill_active()
+                if isinstance(rc, int) and rc != 0 and not saw_timeout:
+                    yield f"\n[Error] Antigravity CLI exited with code {rc}.\n"
         finally:
             poll_fn = getattr(proc, "poll", None)
             if callable(poll_fn):
