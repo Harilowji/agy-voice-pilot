@@ -1,11 +1,11 @@
 {
   "language": "vi",
-  "paths": {
-    "whisper_model_dir": "./.runtime/models",
-    "temp_dir": "./.runtime/temp",
-    "reply_file": "reply.txt",
-    "uv_cache_dir": ""
-  },
+  "workspace_dir": "",
+  "temp_dir": "./.runtime/temp",
+  "whisper_model_dir": "./.runtime/models",
+  "toggle_hotkey": "alt+space",
+  "ptt_hotkey": "f9",
+  "default_computer_use": true,
   "stt": {
     "model_size": "small",
     "device": "auto",
@@ -14,10 +14,7 @@
     "sample_rate": 16000,
     "beam_size": 3,
     "vad_filter": true,
-    "input_device": null,
-    "initial_prompt": "",
-    "initial_prompt_vi": "Antigravity, GitHub, Windows, CapCut, Playwright, PowerShell, VS Code, Chrome, npm, pytest, uvx, windows-mcp, dừng lại, hủy, ngưng, tắt ngay.",
-    "initial_prompt_en": "Antigravity, GitHub, Windows, CapCut, Playwright, PowerShell, VS Code, Chrome, npm, pytest, uvx, windows-mcp, stop, abort, cancel."
+    "input_device": null
   },
   "tts": {
     "enabled": true,
@@ -26,137 +23,6 @@
     "voice_en": "en-US-AriaNeural",
     "rate": "+5%",
     "volume": "+0%",
-    "watch_reply_file": true,
-    "reply_poll_interval_sec": 0.4,
     "offline_fallback": true
-  },
-  "hotkeys": {
-    "push_to_talk": "f9",
-    "emergency_stop": "f12",
-    "read_clipboard": "ctrl+alt+r"
-  },
-  "emergency_stop": {
-    "mouse_corner_failsafe": true,
-    "corner_threshold_px": 5,
-    "corner_hold_sec": 0.25,
-    "corner_poll_interval_sec": 0.025,
-    "voice_guard_default_enabled": false,
-    "voice_guard_chunk_sec": 1.4,
-    "voice_guard_rms_threshold": 0.025,
-    "send_ctrl_c_on_stop": true,
-    "beep_on_stop": true,
-    "stop_keywords": [
-      "dừng",
-      "dừng lại",
-      "dừng ngay",
-      "stop",
-      "hủy",
-      "hủy bỏ",
-      "ngưng",
-      "tắt ngay",
-      "abort",
-      "cancel"
-    ]
-  },
-  "dispatcher": {
-    "default_mode": "SAFE_PASTE",
-    "auto_send_countdown_sec": 1.2,
-    "restore_clipboard": false,
-    "strict_whitelist_in_safe_paste": false,
-    "window_whitelist": [
-      "Antigravity",
-      "WindowsTerminal",
-      "Code",
-      "pwsh",
-      "powershell",
-      "cmd"
-    ],
-    "game_blocklist": [
-      "VALORANT-Win64-Shipping",
-      "Valorant",
-      "TslGame",
-      "PUBG",
-      "RiotClientServices",
-      "League of Legends",
-      "cs2",
-      "Counter-Strike",
-      "EasyAntiCheat",
-      "BEService"
-    ]
-  },
-  "hud": {
-    "opacity": 0.92,
-    "margin_right": 24,
-    "margin_top": 24
-  },
-  "post_process": {
-    "enabled": false,
-    "base_url": "http://127.0.0.1:1234/v1",
-    "model": "qwen/qwen3-14b",
-    "mode": "clean",
-    "timeout_sec": 0.8,
-    "temperature": 0.15,
-    "max_tokens": 256,
-    "reasoning_effort": "none",
-    "glossary": [
-      "Antigravity",
-      "pytest",
-      "ruff",
-      "uv",
-      "pyproject.toml",
-      "LM Studio"
-    ]
-  },
-  "voice_macros": {
-    "enabled": true,
-    "prompts": {
-      "review diff": "Review the current git diff for bugs, edge cases, and missing tests.",
-      "kiểm tra test": "Chạy ruff check và pytest rồi tóm tắt kết quả ngắn gọn."
-    }
-  },
-  "desktop_commander": {
-    "enabled": true,
-    "use_llm_intent_parser": true,
-    "scan_start_menu": true,
-    "confirm_destructive_only": true,
-    "apps": {
-      "vscode": "code",
-      "chrome": "chrome",
-      "edge": "msedge",
-      "terminal": "wt",
-      "discord": "discord://",
-      "notepad": "notepad",
-      "explorer": "explorer"
-    },
-    "links": {
-      "youtube": "https://youtube.com",
-      "github": "https://github.com",
-      "gmail": "https://mail.google.com"
-    }
-  },
-  "ui": {
-    "host": "127.0.0.1",
-    "port": 8765,
-    "auto_open_browser": true,
-    "app_window_mode": true,
-    "default_engine": "antigravity",
-    "antigravity_mode": "cli",
-    "workspace_dir": "",
-    "workspace_profiles": {},
-    "active_workspace_profile": "",
-    "auto_read_tts": true,
-    "show_mini_hud": false
-  },
-  "memory": {
-    "enabled": true,
-    "max_context_chars": 600
-  },
-  "call_mode": {
-    "avatar_style": "mascot",
-    "hands_free_silence_sec": 0.9,
-    "hands_free_speech_threshold": 0.025,
-    "hands_free_max_utterance_sec": 25.0,
-    "barge_in_enabled": false,
-    "barge_in_multiplier": 2.5
   }
 }

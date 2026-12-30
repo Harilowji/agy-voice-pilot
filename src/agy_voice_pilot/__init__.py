@@ -1,6 +1,4 @@
-"""agy-voice-pilot: Two-way voice pilot with 3-layer OS emergency stop for Antigravity."""
+"""agy-voice-pilot v2.0.0 — Ultra-minimal floating pill for Antigravity + /computer-use."""
 
-from __future__ import annotations
-
-__version__ = "1.0.1"
 __all__ = ["__version__"]
+__version__ = "2.0.0"

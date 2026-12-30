@@ -1,12 +1,11 @@
 ﻿<#
 .SYNOPSIS
-    Create or remove a silent Windows Desktop shortcut for agy-voice-pilot (zero console window).
+    Create or remove a silent Windows Desktop shortcut for agy-voice-pilot v2 (zero console window).
 
 .DESCRIPTION
     Resolves the repository root dynamically via `$PSScriptRoot` and creates `AGY Voice Pilot.lnk`
-    on the current user's Desktop pointing directly to `.venv\Scripts\pythonw.exe` with
-    `-m agy_voice_pilot.main --app` and the custom dark-purple app icon — avoiding any black
-    terminal flash or `.vbs` antivirus warnings.
+    on the current user's Desktop pointing directly to `.venv\Scripts\pythonw.exe -m agy_voice_pilot.main`
+    with the custom app icon — avoiding any black console window.
 
 .EXAMPLE
     .\scripts\create-desktop-shortcut.ps1
@@ -85,17 +84,17 @@ $iconPath = Join-Path $repoRoot 'src\agy_voice_pilot\assets\app_icon.ico'
 $wsh = New-Object -ComObject WScript.Shell
 $shortcut = $wsh.CreateShortcut($shortcutPath)
 $shortcut.TargetPath = $pythonwPath
-$shortcut.Arguments = '-m agy_voice_pilot.main --app'
+$shortcut.Arguments = '-m agy_voice_pilot.main'
 $shortcut.WorkingDirectory = $repoRoot
 $shortcut.WindowStyle = 1
-$shortcut.Description = 'AGY Voice Pilot — Antigravity Desktop Voice Chatbot & 3-Layer OS Emergency Stop'
+$shortcut.Description = 'AGY Voice Pilot — Floating Copilot Pill for Antigravity + /computer-use'
 if (Test-Path -LiteralPath $iconPath -PathType Leaf) {
     $shortcut.IconLocation = "$iconPath,0"
 }
 $shortcut.Save()
 
 Write-Output "CREATED: $shortcutPath"
-Write-Output "TARGET: $pythonwPath -m agy_voice_pilot.main --app"
+Write-Output "TARGET: $pythonwPath -m agy_voice_pilot.main"
 if (Test-Path -LiteralPath $iconPath -PathType Leaf) {
     Write-Output "ICON: $iconPath"
 }

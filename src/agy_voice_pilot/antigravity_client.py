@@ -1,15 +1,15 @@
-"""Direct Antigravity CLI subprocess runner with streaming stdout and E-Stop process-tree kill."""
+"""Direct Antigravity CLI subprocess runner with /computer-use, attachments, streaming & instant kill."""
 
 from __future__ import annotations
 
-import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,21 +20,8 @@ logger = logging.getLogger(__name__)
 
 _CLI_CANDIDATES: tuple[str, ...] = ("agy", "antigravity", "gemini")
 MAX_RUNNER_PROMPT_CHARS = 32_000
-_WINDOWS_MCP_SESSION_SETTINGS: str = json.dumps(
-    {"permissions": {"allow": ["mcp(windows-mcp)", "mcp(windows-mcp/*)", "mcp(windows-mcp:*)"]}},
-    separators=(",", ":"),
-)
-
-
-def sanitize_runner_prompt(prompt: str, max_chars: int = MAX_RUNNER_PROMPT_CHARS) -> str:
-    """Strip NUL bytes and bound prompt length before passing to CLI argv."""
-    cleaned = str(prompt or "").replace("\x00", "").strip()
-    if not cleaned:
-        raise ValueError("Runner prompt cannot be empty")
-    cap = max(64, int(max_chars))
-    if len(cleaned) > cap:
-        cleaned = cleaned[:cap]
-    return cleaned
+_CU_SHORT_RE = re.compile(r"^/cu(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_CU_FULL_RE = re.compile(r"^/computer-use(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -42,6 +29,59 @@ class AntigravityCliInfo:
     executable: Path
     name: str
     supports_print: bool = True
+
+
+def format_prompt(
+    prompt: str,
+    *,
+    computer_use: bool = False,
+    attachments: Sequence[Path | str] = (),
+    max_chars: int = MAX_RUNNER_PROMPT_CHARS,
+) -> tuple[str, bool]:
+    """Normalize prompt, expand /cu or prepend /computer-use, and append file attachments."""
+    cleaned = str(prompt or "").replace("\x00", "").strip()
+
+    norm_attachments: list[str] = []
+    seen: set[str] = set()
+    for item in attachments:
+        raw_path = str(item or "").replace("\x00", "").strip()
+        if not raw_path:
+            continue
+        norm = str(Path(raw_path))
+        key = norm.lower() if sys.platform == "win32" else norm
+        if key not in seen:
+            seen.add(key)
+            norm_attachments.append(norm)
+
+    if not cleaned and not norm_attachments:
+        raise ValueError("Prompt cannot be empty")
+
+    effective_cu = bool(computer_use)
+    if cleaned:
+        short_match = _CU_SHORT_RE.match(cleaned)
+        full_match = _CU_FULL_RE.match(cleaned)
+        if short_match:
+            body = (short_match.group(1) or "").strip()
+            cleaned = f"/computer-use {body}" if body else "/computer-use"
+            effective_cu = True
+        elif full_match:
+            body = (full_match.group(1) or "").strip()
+            cleaned = f"/computer-use {body}" if body else "/computer-use"
+            effective_cu = True
+        elif effective_cu:
+            cleaned = f"/computer-use {cleaned}"
+    else:
+        body = "Inspect the attached file(s)."
+        cleaned = f"/computer-use {body}" if effective_cu else body
+
+    if norm_attachments:
+        lines = "\n".join(f"- {path}" for path in norm_attachments)
+        cleaned = f"{cleaned}\n\nAttached files:\n{lines}"
+
+    cap = max(64, int(max_chars))
+    if len(cleaned) > cap:
+        cleaned = cleaned[:cap]
+    return cleaned, effective_cu
 
 
 def detect_antigravity_cli(
@@ -52,10 +92,8 @@ def detect_antigravity_cli(
     for candidate in _CLI_CANDIDATES:
         found = resolver(candidate)
         if found:
-            path = Path(found)
-            return AntigravityCliInfo(executable=path, name=candidate, supports_print=True)
+            return AntigravityCliInfo(executable=Path(found), name=candidate, supports_print=True)
 
-    # Fallback check for standard Windows user-local agy install location when not on PATH
     if which_fn is None and sys.platform == "win32":
         local_app_data = os.environ.get("LOCALAPPDATA", "")
         if local_app_data:
@@ -69,23 +107,14 @@ def build_cli_command(
     cli_info: AntigravityCliInfo,
     prompt: str,
     workspace_dir: Path | None = None,
-    auto_mode: bool = False,
+    computer_use: bool = False,
 ) -> list[str]:
     """Construct non-interactive CLI arguments for agy/antigravity/gemini."""
     cmd = [str(cli_info.executable), "-p", prompt]
     if cli_info.name in {"agy", "antigravity"}:
         cmd.extend(["--output-format", "text"])
-        if auto_mode:
-            cmd.extend(
-                [
-                    "--mode",
-                    "auto",
-                    "--print-timeout",
-                    "90s",
-                    "--settings",
-                    _WINDOWS_MCP_SESSION_SETTINGS,
-                ]
-            )
+        if computer_use:
+            cmd.extend(["--mode", "auto", "--print-timeout", "120s"])
         if workspace_dir is not None and workspace_dir.is_dir():
             cmd.extend(["--add-dir", str(workspace_dir)])
     return cmd
@@ -134,8 +163,8 @@ def _kill_process_tree(proc: Any) -> list[int]:
     return killed_pids
 
 
-class AntigravityCliRunner:
-    """Runs non-interactive prompts via agy/antigravity/gemini CLI with live stdout streaming."""
+class AntigravityClient:
+    """Direct Antigravity CLI runner with streaming stdout and instant process-tree cancellation."""
 
     def __init__(
         self,
@@ -144,7 +173,6 @@ class AntigravityCliRunner:
         kill_tree_fn: Callable[[Any], list[int]] | None = None,
         dry_run: bool | None = None,
     ) -> None:
-        self._which_fn = which_fn
         self._popen_fn = popen_fn or subprocess.Popen
         self._kill_tree_fn = kill_tree_fn or _kill_process_tree
         if dry_run is None:
@@ -159,6 +187,7 @@ class AntigravityCliRunner:
         )
         self._lock = threading.Lock()
         self._active_proc: Any = None
+        self._active_cancel: threading.Event | None = None
 
     @property
     def is_dry_run(self) -> bool:
@@ -178,10 +207,18 @@ class AntigravityCliRunner:
             proc = self._active_proc
             return int(proc.pid) if proc is not None and getattr(proc, "pid", None) else None
 
-    def kill_active(self) -> list[int]:
-        """Immediately terminate any active CLI subprocess tree (wired to E-Stop)."""
+    @property
+    def is_running(self) -> bool:
         with self._lock:
+            return self._active_proc is not None
+
+    def kill_active(self) -> list[int]:
+        """Immediately terminate any active Antigravity CLI subprocess tree."""
+        with self._lock:
+            cancel_ev = self._active_cancel
             proc = self._active_proc
+        if cancel_ev is not None:
+            cancel_ev.set()
         if proc is None:
             return []
         killed = self._kill_tree_fn(proc)
@@ -190,43 +227,46 @@ class AntigravityCliRunner:
                 self._active_proc = None
         return killed
 
+    def cancel(self) -> list[int]:
+        """Alias for kill_active() wired to Esc / Stop."""
+        return self.kill_active()
+
     def stream_prompt(
         self,
         prompt: str,
+        *,
+        computer_use: bool = False,
+        attachments: Sequence[Path | str] = (),
         workspace_dir: Path | None = None,
         cancel_event: threading.Event | None = None,
-        auto_mode: bool = False,
     ) -> Iterator[str]:
-        """Execute `prompt` non-interactively and yield UTF-8 stdout chunks as they arrive."""
-        safe_prompt = sanitize_runner_prompt(prompt)
+        """Execute prompt via Antigravity CLI and yield UTF-8 stdout chunks live."""
+        formatted_prompt, effective_cu = format_prompt(
+            prompt,
+            computer_use=computer_use,
+            attachments=attachments,
+        )
+        local_cancel = cancel_event or threading.Event()
 
         if self._dry_run:
-            if cancel_event is not None and cancel_event.is_set():
+            if local_cancel.is_set():
                 return
             ws_name = workspace_dir.name if workspace_dir is not None else "workspace"
-            mode_label = "auto" if auto_mode else "standard"
-            preview = safe_prompt.splitlines()[0][:120]
-            yield (
-                f"[DRY-RUN Antigravity runner ({mode_label}, {ws_name})] "
-                f"No OS command executed. Prompt received: {preview}\n"
-            )
+            mode_label = "computer-use" if effective_cu else "standard"
+            yield f"[DRY-RUN Antigravity ({mode_label}, {ws_name})]\n{formatted_prompt}\n"
             return
 
         if not self.is_available or self._cli_info is None:
             raise FileNotFoundError("No supported Antigravity/agy/gemini CLI found on PATH")
 
-        # Ensure any previous active subprocess is cleaned up before starting a new turn
         self.kill_active()
 
-        cwd: str | None = None
-        if workspace_dir is not None and workspace_dir.is_dir():
-            cwd = str(workspace_dir)
-
+        cwd = str(workspace_dir) if workspace_dir is not None and workspace_dir.is_dir() else None
         cmd = build_cli_command(
             self._cli_info,
-            prompt=safe_prompt,
+            prompt=formatted_prompt,
             workspace_dir=workspace_dir,
-            auto_mode=auto_mode,
+            computer_use=effective_cu,
         )
         popen_kwargs: dict[str, Any] = {
             "stdout": subprocess.PIPE,
@@ -244,20 +284,24 @@ class AntigravityCliRunner:
         proc = self._popen_fn(cmd, **popen_kwargs)
         with self._lock:
             self._active_proc = proc
+            self._active_cancel = local_cancel
 
         try:
             stdout = getattr(proc, "stdout", None)
             if stdout is not None:
                 for line in iter(stdout.readline, ""):
-                    if cancel_event is not None and cancel_event.is_set():
+                    if local_cancel.is_set():
                         self.kill_active()
                         break
                     if line:
                         yield line
-            try:
-                proc.wait(timeout=5.0)
-            except Exception:
+            if local_cancel.is_set():
                 self.kill_active()
+            else:
+                try:
+                    proc.wait(timeout=5.0)
+                except Exception:
+                    self.kill_active()
         finally:
             poll_fn = getattr(proc, "poll", None)
             if callable(poll_fn):
@@ -275,3 +319,5 @@ class AntigravityCliRunner:
             with self._lock:
                 if self._active_proc is proc:
                     self._active_proc = None
+                if self._active_cancel is local_cancel:
+                    self._active_cancel = None
