@@ -5,26 +5,26 @@ All notable changes to **`agy-voice-pilot`** are documented in this file.
 ## [2.2.0] - 2026-12-31
 
 ### Added
-- **Windows UI Automation Number Overlay (ui_inspector.py, overlay_ui.py):** 0-token show numbers / hiện số -> click <N> / ấm <N> (plus double/right click) with bounded <350ms foreground inspection, click-through badges, and 2K/mixed-DPI multi-monitor mapping.
-- **On-Screen Highlight Mode:** highlight <name> / chỉ <name> draws a 4-second glowing cyan callout around matching UI controls without clicking.
+- **Windows UI Automation Number Overlay (`ui_inspector.py`, `overlay_ui.py`):** 0-token `show numbers` / `hiện số` -> `click <N>` / `bấm <N>` (plus double/right click) with bounded `<350ms` foreground inspection, click-through badges, and 2K/mixed-DPI multi-monitor mapping.
+- **On-Screen Highlight Mode:** `highlight <name>` / `chỉ <name>` draws a 4-second glowing cyan callout around matching UI controls without clicking.
 
 ## [2.1.0] - 2026-12-31
 
 ### Added
-- **Local Command Router (local_commands.py):** <25ms, 0-token VN/EN commands for quick folders, Win32 volume/media keys, wheel scroll, safe hotkeys, and Pictures\Screenshots capture + clipboard, with strict AI-passthrough guards.
-- **Emergency Stop:** Thread-safe cancel() (	askkill /T /F /PID for Antigravity CLI and abort for LM Studio) via drawer Stop button or Esc.
-- **Local LM Studio Backend Toggle:** Lightning toggle on the pill (plus /local and /agy prefixes) with auto model discovery at http://127.0.0.1:1234/v1 and base64 image_url vision support.
+- **Local Command Router (`local_commands.py`):** `<25ms`, 0-token VN/EN commands for quick folders, Win32 volume/media keys, wheel scroll, safe hotkeys, and `Pictures\Screenshots` capture + clipboard, with strict AI-passthrough guards.
+- **Emergency Stop:** Thread-safe `cancel()` (`taskkill /T /F /PID` for Antigravity CLI and abort for LM Studio) via drawer `Stop` button or `Esc`.
+- **Local LM Studio Backend Toggle:** Lightning toggle on the pill (plus `/local` and `/agy` prefixes) with auto model discovery at `http://127.0.0.1:1234/v1` and base64 `image_url` vision support.
 
 ## [2.0.1] - 2026-12-30
 
 ### Fixed & Added
-- Resolved AGY_ERROR: print_timeout stall by passing --dangerously-skip-permissions in headless print mode and setting default_computer_use = false.
-- Added <50ms zero-token FastAppLauncher (quick_launch.py), live Working... X.Xs timer, and upgraded the app icon to a minimal indigo waveform squircle.
+- Resolved `AGY_ERROR: print_timeout` stall by passing `--dangerously-skip-permissions` in headless print mode and setting `default_computer_use = false`.
+- Added `<50ms` zero-token `FastAppLauncher` (`quick_launch.py`), live `Working... X.Xs` timer, and upgraded the app icon to a minimal indigo waveform squircle.
 
 ## [2.0.0] - 2026-12-30
 
 ### Changed
-- Rebooted main as an ultra-minimal PySide6 floating pill (Alt+Space, F9 aster-whisper, drag-and-drop / Ctrl+V attachments, /computer-use toggle, optional edge-tts). Previous v1 web chatbot archived on branch rchive/v1-full.
+- Rebooted `main` as an ultra-minimal PySide6 floating pill (`Alt+Space`, `F9` `faster-whisper`, drag-and-drop / `Ctrl+V` attachments, `/computer-use` toggle, optional `edge-tts`). Previous v1 web chatbot archived on branch `archive/v1-full`.
 
 ## [1.0.0] — Flagship Multimodal Voice & Screen OS Companion
 
