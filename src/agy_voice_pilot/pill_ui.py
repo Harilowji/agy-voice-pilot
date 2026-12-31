@@ -34,6 +34,7 @@ from PySide6.QtGui import (
     QLinearGradient,
     QMouseEvent,
     QPainter,
+    QPainterPath,
     QPaintEvent,
     QPen,
     QPixmap,
@@ -58,8 +59,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .antigravity_client import AntigravityClient
+from .antigravity_client import AntigravityClient, LocalLLMClient, resolve_backend_prompt
 from .config import AppConfig
+from .local_commands import LocalCommandRouter
 from .quick_launch import FastAppLauncher
 from .stt_tts import AudioRecorder, TTSEngine, WhisperSTTEngine
 
@@ -306,6 +308,72 @@ class ComputerUseButton(QAbstractButton):
         painter.end()
 
 
+class BackendToggleButton(QAbstractButton):
+    """Compact circular lightning toggle switching Antigravity CLI vs Local LM Studio."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setFixedSize(34, 34)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._hovered = False
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        rect = QRectF(self.rect())
+        cx, cy = rect.center().x(), rect.center().y()
+        active = self.isChecked()
+
+        if active:
+            glow = QRadialGradient(cx, cy, 17.0)
+            glow.setColorAt(0.0, QColor(16, 185, 129, 105 if self._hovered else 80))
+            glow.setColorAt(0.65, QColor(52, 211, 153, 42))
+            glow.setColorAt(1.0, QColor(52, 211, 153, 0))
+            painter.setBrush(glow)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(rect.adjusted(0.5, 0.5, -0.5, -0.5))
+
+            ring_grad = QLinearGradient(3, 3, 31, 31)
+            ring_grad.setColorAt(0.0, QColor("#10B981"))
+            ring_grad.setColorAt(1.0, QColor("#34D399"))
+            painter.setBrush(QColor(6, 78, 59, 210))
+            painter.setPen(QPen(ring_grad, 1.4))
+            painter.drawEllipse(QRectF(3.5, 3.5, 27.0, 27.0))
+        else:
+            bg = QColor("#32323A") if self._hovered else QColor("#27272D")
+            painter.setBrush(bg)
+            painter.setPen(QPen(QColor("#3F3F46"), 1.0))
+            painter.drawEllipse(QRectF(3.5, 3.5, 27.0, 27.0))
+
+        # Crisp minimalist lightning bolt glyph
+        bolt = QPainterPath()
+        bolt.moveTo(18.6, 10.2)
+        bolt.lineTo(12.8, 17.8)
+        bolt.lineTo(16.7, 17.8)
+        bolt.lineTo(15.4, 23.8)
+        bolt.lineTo(21.2, 16.2)
+        bolt.lineTo(17.3, 16.2)
+        bolt.closeSubpath()
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#D1FAE5") if active else QColor("#A1A1AA"))
+        painter.drawPath(bolt)
+        painter.end()
+
+
 class WaveformButton(QAbstractButton):
     """Right circular voice button showing subtle live audio bars while dictating."""
 
@@ -515,10 +583,20 @@ class PillWindow(QWidget):
         recorder: AudioRecorder | None = None,
         on_quit: Callable[[], None] | None = None,
         launcher: FastAppLauncher | None = None,
+        local_client: LocalLLMClient | None = None,
+        command_router: LocalCommandRouter | None = None,
     ) -> None:
         super().__init__()
         self.config = config
         self.client = client
+        self.local_client = (
+            local_client
+            if local_client is not None
+            else LocalLLMClient(
+                api_base=config.local_api_base,
+                model=config.local_model,
+            )
+        )
         self.stt = stt
         self.tts = tts
         self.recorder = recorder or AudioRecorder(
@@ -526,14 +604,23 @@ class PillWindow(QWidget):
             input_device=config.stt.input_device,
         )
         self.launcher = launcher if launcher is not None else FastAppLauncher()
+        self.command_router = (
+            command_router
+            if command_router is not None
+            else LocalCommandRouter(launcher=self.launcher)
+        )
         self._on_quit = on_quit
 
         self._computer_use_enabled = bool(config.default_computer_use)
+        self._backend = (
+            "local" if str(config.default_backend).strip().lower() == "local" else "antigravity"
+        )
         self._attachments: list[Path] = []
         self._drag_offset: QPoint | None = None
         self._user_moved = False
         self._is_streaming = False
         self._run_started_at = 0.0
+        self._stopped_elapsed: float | None = None
         self._run_status_prefix = "Working..."
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.setInterval(100)
@@ -557,6 +644,7 @@ class PillWindow(QWidget):
         self._build_tray()
         self._wire_signals()
         self.set_computer_use(self._computer_use_enabled)
+        self.set_backend(self._backend)
 
         # Wire live audio & TTS callbacks to Qt signals
         self.recorder._on_level = self._audio_level_signal.emit
@@ -570,6 +658,14 @@ class PillWindow(QWidget):
         return self._computer_use_enabled
 
     @property
+    def active_backend(self) -> str:
+        return self._backend
+
+    @property
+    def is_local_backend(self) -> bool:
+        return self._backend == "local"
+
+    @property
     def attachments(self) -> list[Path]:
         return list(self._attachments)
 
@@ -579,7 +675,7 @@ class PillWindow(QWidget):
         root.setSpacing(8)
         root.setSizeConstraint(QVBoxLayout.SizeConstraint.SetFixedSize)
 
-        # 1. Floating Pill Bar (strictly 3 elements on the bar)
+        # 1. Floating Pill Bar (compact 4-element bar: CU + Local toggle + Input + Voice)
         self.pill_bar = QFrame(self)
         self.pill_bar.setObjectName("PillBar")
         self.pill_bar.setFixedSize(PILL_WIDTH, PILL_HEIGHT)
@@ -593,14 +689,16 @@ class PillWindow(QWidget):
 
         bar_layout = QHBoxLayout(self.pill_bar)
         bar_layout.setContentsMargins(9, 0, 9, 0)
-        bar_layout.setSpacing(8)
+        bar_layout.setSpacing(6)
 
         self.cu_button = ComputerUseButton(self.pill_bar)
+        self.local_button = BackendToggleButton(self.pill_bar)
         self.prompt_input = PromptLineEdit(self.pill_bar)
         self.wave_button = WaveformButton(self.pill_bar)
         self.wave_button.setToolTip(f"Click or hold {self.config.ptt_hotkey.upper()} to dictate")
 
         bar_layout.addWidget(self.cu_button)
+        bar_layout.addWidget(self.local_button)
         bar_layout.addWidget(self.prompt_input, 1)
         bar_layout.addWidget(self.wave_button)
         root.addWidget(self.pill_bar)
@@ -648,8 +746,9 @@ class PillWindow(QWidget):
 
         self.status_label = QLabel("Ready", self.response_card)
         self.status_label.setObjectName("StatusLabel")
-        self.stop_button = QPushButton("Stop (Esc)", self.response_card)
+        self.stop_button = QPushButton("Stop", self.response_card)
         self.stop_button.setObjectName("StopBtn")
+        self.stop_button.setToolTip("Stop (Esc)")
         self.stop_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.stop_button.setVisible(False)
 
@@ -700,10 +799,14 @@ class PillWindow(QWidget):
         self.cu_action = QAction("Toggle /computer-use", self)
         self.cu_action.setCheckable(True)
         self.cu_action.setChecked(self._computer_use_enabled)
+        self.local_action = QAction("Local LM Studio (0 quota)", self)
+        self.local_action.setCheckable(True)
+        self.local_action.setChecked(self.is_local_backend)
         self.quit_action = QAction("Quit", self)
 
         self.tray_menu.addAction(self.show_action)
         self.tray_menu.addAction(self.cu_action)
+        self.tray_menu.addAction(self.local_action)
         self.tray_menu.addSeparator()
         self.tray_menu.addAction(self.quit_action)
 
@@ -714,6 +817,12 @@ class PillWindow(QWidget):
     def _wire_signals(self) -> None:
         self.cu_button.toggled.connect(self.set_computer_use)
         self.cu_action.toggled.connect(self.set_computer_use)
+        self.local_button.toggled.connect(
+            lambda checked: self.set_backend("local" if checked else "antigravity")
+        )
+        self.local_action.toggled.connect(
+            lambda checked: self.set_backend("local" if checked else "antigravity")
+        )
         self.hide_button.clicked.connect(self.hide_pill)
         self.wave_button.clicked.connect(self._toggle_dictation)
 
@@ -796,6 +905,34 @@ class PillWindow(QWidget):
 
     def toggle_computer_use(self) -> None:
         self.set_computer_use(not self._computer_use_enabled)
+
+    def set_backend(self, backend: str) -> None:
+        normalized = "local" if str(backend or "").strip().lower() == "local" else "antigravity"
+        self._backend = normalized
+        is_local = normalized == "local"
+        if self.local_button.isChecked() != is_local:
+            self.local_button.blockSignals(True)
+            self.local_button.setChecked(is_local)
+            self.local_button.blockSignals(False)
+        if self.local_action.isChecked() != is_local:
+            self.local_action.blockSignals(True)
+            self.local_action.setChecked(is_local)
+            self.local_action.blockSignals(False)
+        if is_local:
+            self.local_button.setToolTip(
+                "Backend: Local LM Studio (0 quota, text + vision)\n"
+                "Click to switch to Antigravity (or prefix /agy)"
+            )
+            self.prompt_input.setPlaceholderText("Ask Local LM Studio (0 quota) or drop images...")
+        else:
+            self.local_button.setToolTip(
+                "Backend: Antigravity CLI\nClick to switch to Local LM Studio (or prefix /local)"
+            )
+            self.prompt_input.setPlaceholderText("Ask Antigravity or drag & drop files here...")
+        self.local_button.update()
+
+    def toggle_backend(self) -> None:
+        self.set_backend("antigravity" if self.is_local_backend else "local")
 
     # --- Attachments (Drag & Drop + Ctrl+V image paste) ---
 
@@ -952,30 +1089,60 @@ class PillWindow(QWidget):
         self.prompt_input.clear()
         self.clear_attachments()
 
-        # Zero-latency Fast App Launcher for simple single-step launch requests
+        # Zero-token Local Command Router (folders, media/volume, scroll, hotkeys, screenshot, apps)
         if not attached and raw_text:
+            was_visible = self.isVisible()
+            hid_for_input = False
+
+            def _before_local_input() -> None:
+                nonlocal hid_for_input
+                if was_visible and self.isVisible():
+                    hid_for_input = True
+                    self.hide()
+                    app = QApplication.instance()
+                    if app is not None:
+                        app.processEvents()
+                    time.sleep(0.05)
+
             try:
-                launched = self.launcher.try_launch(raw_text)
+                cmd_result = self.command_router.try_execute(
+                    raw_text, before_input=_before_local_input
+                )
             except Exception as exc:
-                logger.warning("FastAppLauncher failed for %r: %s", raw_text, exc)
-                launched = None
-            if launched is not None:
-                app_name, elapsed_ms = launched
-                msg = f"Opened {app_name} ({elapsed_ms:.0f}ms)"
+                logger.warning("LocalCommandRouter failed for %r: %s", raw_text, exc)
+                cmd_result = None
+            if cmd_result is not None:
                 self._is_streaming = False
-                self._last_response = msg
-                self.response_text.setPlainText(msg)
+                self._last_response = cmd_result.message
+                self.response_text.setPlainText(cmd_result.message)
                 self.status_label.setText("Done")
                 self.stop_button.setVisible(False)
                 self.copy_button.setText("Copy")
-                self._expand_card()
+                if hid_for_input and not cmd_result.keep_hidden_after:
+                    self.show()
+                    self.raise_()
+                    self._expand_card()
+                elif not hid_for_input:
+                    self._expand_card()
                 return True
 
-        use_cu = self._computer_use_enabled or raw_text.lower().startswith(("/cu", "/computer-use"))
+        backend, routed_prompt = resolve_backend_prompt(raw_text, default_backend=self._backend)
+        if not routed_prompt and not attached:
+            return False
+
+        use_cu = backend == "antigravity" and (
+            self._computer_use_enabled or routed_prompt.lower().startswith(("/cu", "/computer-use"))
+        )
         self._is_streaming = True
         self._last_response = ""
         self._run_started_at = time.monotonic()
-        self._run_status_prefix = "Working (/computer-use)..." if use_cu else "Working..."
+        self._stopped_elapsed = None
+        if backend == "local":
+            self._run_status_prefix = "Working (Local)..."
+        elif use_cu:
+            self._run_status_prefix = "Working (/computer-use)..."
+        else:
+            self._run_status_prefix = "Working..."
         self.response_text.clear()
         self.status_label.setText(f"{self._run_status_prefix} 0.0s")
         self.stop_button.setVisible(True)
@@ -988,19 +1155,30 @@ class PillWindow(QWidget):
 
         def _worker() -> None:
             try:
-                for chunk in self.client.stream_prompt(
-                    raw_text,
-                    computer_use=self._computer_use_enabled,
-                    attachments=attached,
-                    workspace_dir=self.config.workspace_dir,
-                    cancel_event=cancel_ev,
-                ):
+                if backend == "local":
+                    stream = self.local_client.stream_prompt(
+                        routed_prompt,
+                        attachments=attached,
+                        cancel_event=cancel_ev,
+                    )
+                else:
+                    stream = self.client.stream_prompt(
+                        routed_prompt,
+                        computer_use=use_cu,
+                        attachments=attached,
+                        workspace_dir=self.config.workspace_dir,
+                        cancel_event=cancel_ev,
+                    )
+                for chunk in stream:
                     if cancel_ev.is_set():
                         break
                     self._chunk_received.emit(chunk)
                 self._stream_finished.emit(cancel_ev.is_set())
             except Exception as exc:
-                self._stream_failed.emit(str(exc))
+                if cancel_ev.is_set():
+                    self._stream_finished.emit(True)
+                else:
+                    self._stream_failed.emit(str(exc))
 
         self._worker_thread = threading.Thread(target=_worker, name="agy-cli-stream", daemon=True)
         self._worker_thread.start()
@@ -1018,7 +1196,15 @@ class PillWindow(QWidget):
         self._elapsed_timer.stop()
         self._is_streaming = False
         self.stop_button.setVisible(False)
-        self.status_label.setText("Stopped" if cancelled else "Done")
+        if cancelled:
+            elapsed = (
+                self._stopped_elapsed
+                if self._stopped_elapsed is not None
+                else max(0.0, time.monotonic() - self._run_started_at)
+            )
+            self.status_label.setText(f"Stopped ({elapsed:.1f}s)")
+        else:
+            self.status_label.setText("Done")
 
     def _on_stream_failed(self, error_msg: str) -> None:
         self._elapsed_timer.stop()
@@ -1029,6 +1215,8 @@ class PillWindow(QWidget):
             self._append_stream_chunk(f"\n[Error] {error_msg}\n")
 
     def cancel_active(self) -> None:
+        was_streaming = self._is_streaming
+        elapsed = max(0.0, time.monotonic() - self._run_started_at) if was_streaming else 0.0
         self._elapsed_timer.stop()
         if self.recorder.is_recording:
             self.recorder.abort()
@@ -1036,10 +1224,15 @@ class PillWindow(QWidget):
         if self._cancel_event is not None:
             self._cancel_event.set()
         self.client.cancel()
+        self.local_client.cancel()
         self.tts.stop_immediately()
         self._is_streaming = False
         self.stop_button.setVisible(False)
-        if self.response_card.isVisible():
+        if was_streaming:
+            self._stopped_elapsed = elapsed
+            if self.response_card.isVisibleTo(self):
+                self.status_label.setText(f"Stopped ({elapsed:.1f}s)")
+        elif self.response_card.isVisibleTo(self):
             self.status_label.setText("Stopped")
 
     def _handle_escape(self) -> None:

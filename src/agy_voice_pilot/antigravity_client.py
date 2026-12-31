@@ -1,7 +1,9 @@
-"""Direct Antigravity CLI subprocess runner with /computer-use, attachments, streaming & instant kill."""
+"""Direct Antigravity CLI subprocess runner + Local LM Studio (OpenAI-compatible) client."""
 
 from __future__ import annotations
 
+import base64
+import json
 import logging
 import os
 import re
@@ -9,6 +11,8 @@ import shutil
 import subprocess
 import sys
 import threading
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +26,38 @@ _CLI_CANDIDATES: tuple[str, ...] = ("agy", "antigravity", "gemini")
 MAX_RUNNER_PROMPT_CHARS = 32_000
 _CU_SHORT_RE = re.compile(r"^/cu(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _CU_FULL_RE = re.compile(r"^/computer-use(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_LOCAL_PREFIX_RE = re.compile(r"^/local(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_AGY_PREFIX_RE = re.compile(r"^/agy(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+
+_IMAGE_MIME_TYPES: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+}
+
+
+def resolve_backend_prompt(
+    prompt: str,
+    default_backend: str = "antigravity",
+) -> tuple[str, str]:
+    """Resolve one-off /local or /agy (and /cu) prefixes into (backend, cleaned_prompt)."""
+    cleaned = str(prompt or "").replace("\x00", "").strip()
+    local_match = _LOCAL_PREFIX_RE.match(cleaned)
+    if local_match:
+        return "local", (local_match.group(1) or "").strip()
+
+    agy_match = _AGY_PREFIX_RE.match(cleaned)
+    if agy_match:
+        return "antigravity", (agy_match.group(1) or "").strip()
+
+    if _CU_SHORT_RE.match(cleaned) or _CU_FULL_RE.match(cleaned):
+        return "antigravity", cleaned
+
+    normalized = "local" if str(default_backend or "").strip().lower() == "local" else "antigravity"
+    return normalized, cleaned
 
 
 @dataclass(frozen=True)
@@ -130,11 +166,28 @@ def build_cli_command(
 
 
 def _kill_process_tree(proc: Any) -> list[int]:
-    """Terminate and force-kill `proc` plus all recursive child processes."""
+    """Terminate and force-kill `proc` plus recursive children (Windows taskkill /T /F + fallback)."""
     killed_pids: list[int] = []
     pid = getattr(proc, "pid", None)
+    taskkill_ok = False
 
-    if isinstance(pid, int) and pid > 0:
+    if sys.platform == "win32" and isinstance(pid, int) and pid > 0:
+        try:
+            res = subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if res.returncode == 0:
+                taskkill_ok = True
+                killed_pids.append(pid)
+        except Exception:
+            pass
+
+    if not taskkill_ok and isinstance(pid, int) and pid > 0:
         try:
             parent = psutil.Process(pid)
             children = parent.children(recursive=True)
@@ -154,20 +207,29 @@ def _kill_process_tree(proc: Any) -> list[int]:
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
 
-    try:
-        proc.terminate()
-        if isinstance(pid, int) and pid > 0 and pid not in killed_pids:
-            killed_pids.append(pid)
-    except Exception:
-        pass
-
-    try:
-        proc.wait(timeout=0.08)
-    except Exception:
+    poll_fn = getattr(proc, "poll", None)
+    still_alive = True
+    if callable(poll_fn):
         try:
-            proc.kill()
+            still_alive = poll_fn() is None
+        except Exception:
+            still_alive = True
+
+    if still_alive or not taskkill_ok:
+        try:
+            proc.terminate()
+            if isinstance(pid, int) and pid > 0 and pid not in killed_pids:
+                killed_pids.append(pid)
         except Exception:
             pass
+
+        try:
+            proc.wait(timeout=0.08)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
     return killed_pids
 
@@ -197,6 +259,12 @@ class AntigravityClient:
         self._lock = threading.Lock()
         self._active_proc: Any = None
         self._active_cancel: threading.Event | None = None
+        self._was_cancelled = False
+
+    @property
+    def was_cancelled(self) -> bool:
+        with self._lock:
+            return self._was_cancelled
 
     @property
     def is_dry_run(self) -> bool:
@@ -226,6 +294,8 @@ class AntigravityClient:
         with self._lock:
             cancel_ev = self._active_cancel
             proc = self._active_proc
+            if cancel_ev is not None or proc is not None:
+                self._was_cancelled = True
         if cancel_ev is not None:
             cancel_ev.set()
         if proc is None:
@@ -292,6 +362,7 @@ class AntigravityClient:
 
         proc = self._popen_fn(cmd, **popen_kwargs)
         with self._lock:
+            self._was_cancelled = False
             self._active_proc = proc
             self._active_cancel = local_cancel
 
@@ -299,20 +370,24 @@ class AntigravityClient:
         try:
             stdout = getattr(proc, "stdout", None)
             if stdout is not None:
-                for line in iter(stdout.readline, ""):
-                    if local_cancel.is_set():
-                        self.kill_active()
-                        break
-                    if not line:
-                        continue
-                    if "print_timeout" in line or "DEADLINE_EXCEEDED" in line:
-                        saw_timeout = True
-                        yield (
-                            "\n[Timeout] Antigravity timed out before finishing. "
-                            "Try a simpler prompt or toggle off /computer-use.\n"
-                        )
-                        continue
-                    yield line
+                try:
+                    for line in iter(stdout.readline, ""):
+                        if local_cancel.is_set():
+                            self.kill_active()
+                            break
+                        if not line:
+                            continue
+                        if "print_timeout" in line or "DEADLINE_EXCEEDED" in line:
+                            saw_timeout = True
+                            yield (
+                                "\n[Timeout] Antigravity timed out before finishing. "
+                                "Try a simpler prompt or toggle off /computer-use.\n"
+                            )
+                            continue
+                        yield line
+                except (OSError, ValueError):
+                    if not local_cancel.is_set():
+                        raise
             if local_cancel.is_set():
                 self.kill_active()
             else:
@@ -321,7 +396,12 @@ class AntigravityClient:
                     rc = proc.wait(timeout=5.0)
                 except Exception:
                     self.kill_active()
-                if isinstance(rc, int) and rc != 0 and not saw_timeout:
+                if (
+                    isinstance(rc, int)
+                    and rc != 0
+                    and not saw_timeout
+                    and not local_cancel.is_set()
+                ):
                     yield f"\n[Error] Antigravity CLI exited with code {rc}.\n"
         finally:
             poll_fn = getattr(proc, "poll", None)
@@ -340,5 +420,259 @@ class AntigravityClient:
             with self._lock:
                 if self._active_proc is proc:
                     self._active_proc = None
+                if self._active_cancel is local_cancel:
+                    self._active_cancel = None
+
+
+class LocalLLMClient:
+    """Zero-dependency OpenAI-compatible LM Studio client with streaming, vision & cancel()."""
+
+    def __init__(
+        self,
+        api_base: str = "http://127.0.0.1:1234/v1",
+        model: str = "",
+        *,
+        timeout: float = 120.0,
+        urlopen_fn: Callable[..., Any] | None = None,
+    ) -> None:
+        self.api_base = str(api_base or "http://127.0.0.1:1234/v1").strip().rstrip("/")
+        self.model = str(model or "").strip()
+        self.timeout = float(timeout)
+        self._urlopen = urlopen_fn or urllib.request.urlopen
+        self._lock = threading.Lock()
+        self._active_response: Any = None
+        self._active_cancel: threading.Event | None = None
+        self._was_cancelled = False
+
+    @property
+    def was_cancelled(self) -> bool:
+        with self._lock:
+            return self._was_cancelled
+
+    def cancel(self) -> bool:
+        """Abort any in-flight LM Studio HTTP request cleanly."""
+        with self._lock:
+            cancel_ev = self._active_cancel
+            resp = self._active_response
+            had_active = cancel_ev is not None or resp is not None
+            if had_active:
+                self._was_cancelled = True
+        if cancel_ev is not None:
+            cancel_ev.set()
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        with self._lock:
+            if self._active_response is resp:
+                self._active_response = None
+        return had_active
+
+    def resolve_model(self) -> str:
+        """Return configured model or query GET {api_base}/models for the first loaded model."""
+        if self.model:
+            return self.model
+
+        url = f"{self.api_base}/models"
+        req = urllib.request.Request(url, method="GET")
+        try:
+            with self._urlopen(req, timeout=5.0) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            raise RuntimeError(
+                f"LM Studio is not running or unreachable at {self.api_base}. "
+                "Start LM Studio Local Server and load a model."
+            ) from exc
+
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Invalid response from {url}.") from exc
+
+        items = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(items, list) or not items:
+            raise RuntimeError(
+                f"No model is loaded in LM Studio ({self.api_base}). Load a model first."
+            )
+
+        model_ids = [
+            str(entry.get("id", "")).strip()
+            for entry in items
+            if isinstance(entry, dict) and str(entry.get("id", "")).strip()
+        ]
+        if not model_ids:
+            raise RuntimeError(
+                f"No model is loaded in LM Studio ({self.api_base}). Load a model first."
+            )
+        for mid in model_ids:
+            if "embed" not in mid.lower():
+                return mid
+        return model_ids[0]
+
+    @staticmethod
+    def build_payload(
+        prompt: str,
+        model: str,
+        *,
+        attachments: Sequence[Path | str] = (),
+        stream: bool = True,
+    ) -> dict[str, Any]:
+        """Build OpenAI-compatible chat payload with base64 image_url data URIs for vision."""
+        cleaned = str(prompt or "").replace("\x00", "").strip()
+        image_parts: list[dict[str, Any]] = []
+        other_files: list[str] = []
+
+        for item in attachments:
+            raw_path = str(item or "").replace("\x00", "").strip()
+            if not raw_path:
+                continue
+            path = Path(raw_path)
+            mime = _IMAGE_MIME_TYPES.get(path.suffix.lower())
+            if mime and path.is_file():
+                b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+                image_parts.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime};base64,{b64}"},
+                    }
+                )
+            else:
+                other_files.append(str(path))
+
+        if not cleaned and not image_parts and not other_files:
+            raise ValueError("Prompt cannot be empty")
+
+        text_body = cleaned
+        if other_files:
+            listing = "\n".join(f"- {p}" for p in other_files)
+            prefix = text_body or "Inspect the attached file(s)."
+            text_body = f"{prefix}\n\nAttached files:\n{listing}"
+
+        if image_parts:
+            content: Any = [
+                {"type": "text", "text": text_body or "Describe the attached image(s)."},
+                *image_parts,
+            ]
+        else:
+            content = text_body
+
+        return {
+            "model": model,
+            "messages": [{"role": "user", "content": content}],
+            "stream": stream,
+        }
+
+    def stream_prompt(
+        self,
+        prompt: str,
+        *,
+        attachments: Sequence[Path | str] = (),
+        workspace_dir: Path | None = None,
+        computer_use: bool = False,
+        cancel_event: threading.Event | None = None,
+    ) -> Iterator[str]:
+        """Stream chat completion chunks from local LM Studio with clean cancellation."""
+        del workspace_dir, computer_use
+        local_cancel = cancel_event or threading.Event()
+        with self._lock:
+            self._was_cancelled = False
+            self._active_cancel = local_cancel
+
+        if local_cancel.is_set():
+            return
+
+        try:
+            model_id = self.resolve_model()
+        except RuntimeError as exc:
+            if not local_cancel.is_set():
+                yield f"[Local LM Studio] {exc}\n"
+            return
+
+        if local_cancel.is_set():
+            return
+
+        payload = self.build_payload(prompt, model_id, attachments=attachments, stream=True)
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.api_base}/chat/completions",
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+            },
+            method="POST",
+        )
+
+        resp: Any = None
+        try:
+            resp = self._urlopen(req, timeout=self.timeout)
+            with self._lock:
+                self._active_response = resp
+            if local_cancel.is_set():
+                return
+
+            first_line = True
+            for raw_line in resp:
+                if local_cancel.is_set():
+                    break
+                line = (
+                    raw_line.decode("utf-8", errors="replace")
+                    if isinstance(raw_line, (bytes, bytearray))
+                    else str(raw_line)
+                ).strip()
+                if not line:
+                    continue
+
+                if first_line and line.startswith("{"):
+                    # Non-streaming JSON fallback
+                    first_line = False
+                    rest = resp.read()
+                    tail = (
+                        rest.decode("utf-8", errors="replace")
+                        if isinstance(rest, (bytes, bytearray))
+                        else str(rest)
+                    )
+                    parsed = json.loads(line + tail)
+                    choices = parsed.get("choices") or []
+                    if choices and isinstance(choices[0], dict):
+                        msg = choices[0].get("message") or {}
+                        text = msg.get("content")
+                        if text and not local_cancel.is_set():
+                            yield str(text)
+                    break
+
+                first_line = False
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    chunk_obj = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+                choices = chunk_obj.get("choices") or []
+                if not choices or not isinstance(choices[0], dict):
+                    continue
+                delta = choices[0].get("delta") or {}
+                content = delta.get("content")
+                if content and not local_cancel.is_set():
+                    yield str(content)
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+            if not local_cancel.is_set():
+                yield (
+                    f"[Local LM Studio] Request failed ({self.api_base}): {exc}. "
+                    "Ensure LM Studio Local Server is running.\n"
+                )
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+            with self._lock:
+                if self._active_response is resp:
+                    self._active_response = None
                 if self._active_cancel is local_cancel:
                     self._active_cancel = None

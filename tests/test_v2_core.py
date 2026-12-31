@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import os
 import sys
 import threading
 import time
+import urllib.error
 from pathlib import Path
 from typing import Any
 
@@ -15,10 +18,23 @@ import pytest
 from agy_voice_pilot.antigravity_client import (
     AntigravityClient,
     AntigravityCliInfo,
+    LocalLLMClient,
     build_cli_command,
     format_prompt,
+    resolve_backend_prompt,
 )
 from agy_voice_pilot.config import load_config
+from agy_voice_pilot.local_commands import (
+    VK_MEDIA_NEXT_TRACK,
+    VK_MEDIA_PLAY_PAUSE,
+    VK_MEDIA_PREV_TRACK,
+    VK_VOLUME_DOWN,
+    VK_VOLUME_MUTE,
+    VK_VOLUME_UP,
+    LocalCommandRouter,
+    is_excluded_from_local,
+    parse_hotkey_combo,
+)
 from agy_voice_pilot.main import _parse_win32_hotkey, ensure_pythonw_safe_stdio
 from agy_voice_pilot.quick_launch import FastAppLauncher
 from agy_voice_pilot.stt_tts import (
@@ -330,18 +346,20 @@ def test_headless_pyside6_pill_smoke(tmp_path: Path) -> None:
         assert bool(pill.windowFlags() & Qt.WindowType.FramelessWindowHint)
         assert bool(pill.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
 
-        # Strictly 3 elements on the pill bar
+        # Compact 4-element bar: /computer-use + Local toggle + prompt input + waveform voice
         bar_layout = pill.pill_bar.layout()
         assert bar_layout is not None
-        assert bar_layout.count() == 3
+        assert bar_layout.count() == 4
         assert bar_layout.itemAt(0).widget() is pill.cu_button
-        assert bar_layout.itemAt(1).widget() is pill.prompt_input
-        assert bar_layout.itemAt(2).widget() is pill.wave_button
+        assert bar_layout.itemAt(1).widget() is pill.local_button
+        assert bar_layout.itemAt(2).widget() is pill.prompt_input
+        assert bar_layout.itemAt(3).widget() is pill.wave_button
 
-        # Compact response card & chip tray hidden initially; /computer-use OFF by default
+        # Compact response card & chip tray hidden initially; /computer-use & Local OFF by default
         assert pill.response_card.isVisible() is False
         assert pill.chip_tray.isVisible() is False
         assert pill.computer_use_enabled is False
+        assert pill.is_local_backend is False
 
         # Toggle /computer-use syncs pill button & tray menu action
         pill.toggle_computer_use()
@@ -487,3 +505,467 @@ def test_cli_non_interactive_flags_and_timeout_message(tmp_path: Path) -> None:
     out_err = "".join(client_err.stream_prompt("bad prompt"))
     assert "partial" in out_err
     assert "exited with code 2" in out_err
+
+
+def test_config_v21_local_backend_fields_and_env(tmp_path: Path) -> None:
+    """v2.1 local LM Studio config keys load from JSON and AGY_VOICE_* env vars."""
+    local_cfg = tmp_path / "config.local.json"
+    local_cfg.write_text(
+        json.dumps(
+            {
+                "default_backend": "local",
+                "local_api_base": "http://127.0.0.1:1234/v1/",
+                "local_model": "qwen/qwen3-14b",
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_config(
+        project_root=tmp_path,
+        example_path=tmp_path / "missing.json",
+        local_path=local_cfg,
+        env={},
+        create_dirs=False,
+    )
+    assert cfg.default_backend == "local"
+    assert cfg.local_api_base == "http://127.0.0.1:1234/v1"
+    assert cfg.local_model == "qwen/qwen3-14b"
+
+    cfg_env = load_config(
+        project_root=tmp_path,
+        example_path=tmp_path / "missing.json",
+        local_path=local_cfg,
+        env={
+            "AGY_VOICE_DEFAULT_BACKEND": "antigravity",
+            "AGY_VOICE_LOCAL_API_BASE": "http://127.0.0.1:9999/v1/",
+            "AGY_VOICE_LOCAL_MODEL": "qwen-vl",
+        },
+        create_dirs=False,
+    )
+    assert cfg_env.default_backend == "antigravity"
+    assert cfg_env.local_api_base == "http://127.0.0.1:9999/v1"
+    assert cfg_env.local_model == "qwen-vl"
+
+
+def test_local_command_router_matches_and_exclusions(tmp_path: Path) -> None:
+    """LocalCommandRouter executes VN/EN folders, media, scroll, hotkeys, screenshot, apps <25ms."""
+    (tmp_path / "Downloads").mkdir()
+    (tmp_path / "Documents").mkdir()
+    (tmp_path / "Pictures").mkdir()
+    (tmp_path / "VALORANT.lnk").write_bytes(b"")
+
+    opened_folders: list[Path] = []
+    vk_calls: list[tuple[int, int]] = []
+    scroll_calls: list[tuple[str, int]] = []
+    hotkey_calls: list[list[int]] = []
+    screenshot_dirs: list[Path] = []
+    launched_apps: list[str] = []
+    before_hits: list[int] = []
+
+    def _fake_screenshot(save_dir: Path) -> Path:
+        screenshot_dirs.append(save_dir)
+        save_dir.mkdir(parents=True, exist_ok=True)
+        out = save_dir / "screenshot_test.png"
+        out.write_bytes(b"\x89PNG\r\n\x1a\n")
+        return out
+
+    router = LocalCommandRouter(
+        launcher=FastAppLauncher(search_dirs=[tmp_path], launch_fn=launched_apps.append),
+        home_dir=tmp_path,
+        open_folder_fn=opened_folders.append,
+        send_vk_fn=lambda vk, count: vk_calls.append((vk, count)),
+        scroll_fn=lambda direction, ticks: scroll_calls.append((direction, ticks)),
+        hotkey_fn=hotkey_calls.append,
+        screenshot_fn=_fake_screenshot,
+    )
+
+    # Quick folders (EN + VN)
+    r_dl = router.try_execute("open downloads")
+    r_doc = router.try_execute("mở documents")
+    r_pic = router.try_execute("mở thư mục pictures")
+    assert r_dl is not None and r_dl.kind == "folder" and r_dl.elapsed_ms < 25.0
+    assert r_doc is not None and r_doc.kind == "folder"
+    assert r_pic is not None and r_pic.kind == "folder"
+    assert opened_folders == [tmp_path / "Downloads", tmp_path / "Documents", tmp_path / "Pictures"]
+
+    # Volume & media controls (EN + VN)
+    for cmd in [
+        "volume up",
+        "tăng âm lượng 3",
+        "giảm âm lượng",
+        "mute",
+        "tắt tiếng",
+        "play/pause",
+        "next track",
+        "prev track",
+    ]:
+        res = router.try_execute(cmd)
+        assert res is not None and res.kind in {"volume", "media"}
+    assert vk_calls == [
+        (VK_VOLUME_UP, 2),
+        (VK_VOLUME_UP, 3),
+        (VK_VOLUME_DOWN, 2),
+        (VK_VOLUME_MUTE, 1),
+        (VK_VOLUME_MUTE, 1),
+        (VK_MEDIA_PLAY_PAUSE, 1),
+        (VK_MEDIA_NEXT_TRACK, 1),
+        (VK_MEDIA_PREV_TRACK, 1),
+    ]
+
+    # Scroll & hotkeys invoke before_input hook so underlying window receives input
+    r_sc1 = router.try_execute("scroll down 5", before_input=lambda: before_hits.append(1))
+    r_sc2 = router.try_execute("cuộn lên 2", before_input=lambda: before_hits.append(2))
+    assert r_sc1 is not None and r_sc1.kind == "scroll" and r_sc1.keep_hidden_after is True
+    assert r_sc2 is not None and r_sc2.kind == "scroll"
+    assert scroll_calls == [("down", 5), ("up", 2)]
+
+    for hk_cmd in ["press ctrl+c", "bấm alt+tab", "bấm win+d", "press enter"]:
+        res = router.try_execute(hk_cmd, before_input=lambda: before_hits.append(3))
+        assert res is not None and res.kind == "hotkey"
+    assert len(hotkey_calls) == 4
+    assert hotkey_calls[0] == [0x11, 0x43]
+    assert hotkey_calls[3] == [0x0D]
+
+    # Unsafe combos are blocked and not executed
+    assert parse_hotkey_combo("alt+f4") is None
+    assert parse_hotkey_combo("ctrl+alt+delete") is None
+    assert router.try_execute("press alt+f4") is None
+    assert router.try_execute("press ctrl+alt+delete") is None
+
+    # Screenshot (EN + VN)
+    r_ss1 = router.try_execute("screenshot", before_input=lambda: before_hits.append(4))
+    r_ss2 = router.try_execute("chụp màn hình")
+    assert (
+        r_ss1 is not None and r_ss1.kind == "screenshot" and "screenshot_test.png" in r_ss1.message
+    )
+    assert r_ss1.keep_hidden_after is False
+    assert r_ss2 is not None and r_ss2.kind == "screenshot"
+    assert screenshot_dirs == [
+        tmp_path / "Pictures" / "Screenshots",
+        tmp_path / "Pictures" / "Screenshots",
+    ]
+    assert len(before_hits) == 7
+
+    # Delegated FastAppLauncher
+    r_app = router.try_execute("bật valorant")
+    assert (
+        r_app is not None and r_app.kind == "app" and r_app.message.startswith("Opened VALORANT (")
+    )
+    assert launched_apps and launched_apps[0].endswith("VALORANT.lnk")
+
+    # Strict exclusion guard: multi-step, questions, coding, and slash prefixes fall through to AI
+    for excluded in [
+        "open downloads rồi mở chrome",
+        "scroll down and then click",
+        "volume up?",
+        "chụp màn hình là gì",
+        "how to press ctrl+c",
+        "/local open notepad",
+        "/agy open downloads",
+        "/cu open downloads",
+    ]:
+        assert is_excluded_from_local(excluded) is True
+        assert router.try_execute(excluded) is None
+
+
+def test_local_llm_client_vision_payload_streaming_and_cancel(tmp_path: Path) -> None:
+    """LocalLLMClient auto-detects model, encodes base64 vision payload, streams SSE & cancels."""
+    assert resolve_backend_prompt("/local hello", default_backend="antigravity") == (
+        "local",
+        "hello",
+    )
+    assert resolve_backend_prompt("/agy fix bug", default_backend="local") == (
+        "antigravity",
+        "fix bug",
+    )
+    assert resolve_backend_prompt("/cu click ok", default_backend="local") == (
+        "antigravity",
+        "/cu click ok",
+    )
+    assert resolve_backend_prompt("plain text", default_backend="local") == ("local", "plain text")
+
+    # Vision payload with base64 image_url data URI
+    png_bytes = b"\x89PNG\r\n\x1a\nfake-png-data"
+    img_path = tmp_path / "snap.png"
+    img_path.write_bytes(png_bytes)
+    payload = LocalLLMClient.build_payload("describe this", "qwen-vl", attachments=[img_path])
+    assert payload["model"] == "qwen-vl"
+    assert payload["stream"] is True
+    content_parts = payload["messages"][0]["content"]
+    assert isinstance(content_parts, list) and len(content_parts) == 2
+    assert content_parts[0] == {"type": "text", "text": "describe this"}
+    expected_uri = f"data:image/png;base64,{base64.b64encode(png_bytes).decode('ascii')}"
+    assert content_parts[1] == {"type": "image_url", "image_url": {"url": expected_uri}}
+
+    # Model auto-query skips embedding models + SSE streaming + cancel()
+    seen_urls: list[str] = []
+    seen_bodies: list[dict[str, Any]] = []
+
+    class _FakeHttpResp:
+        def __init__(self, lines: list[bytes]) -> None:
+            self._lines = lines
+            self.closed = False
+
+        def read(self) -> bytes:
+            return b"".join(self._lines)
+
+        def __iter__(self) -> Any:
+            for item in self._lines:
+                if self.closed:
+                    break
+                yield item
+
+        def close(self) -> None:
+            self.closed = True
+
+        def __enter__(self) -> _FakeHttpResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            self.close()
+
+    def _fake_urlopen(req: Any, timeout: float = 10.0) -> _FakeHttpResp:
+        del timeout
+        seen_urls.append(req.full_url)
+        if req.full_url.endswith("/models"):
+            body = json.dumps(
+                {
+                    "data": [
+                        {"id": "text-embedding-nomic-embed-text-v1.5"},
+                        {"id": "qwen/qwen3-14b"},
+                    ]
+                }
+            ).encode("utf-8")
+            return _FakeHttpResp([body])
+        seen_bodies.append(json.loads(req.data.decode("utf-8")))
+        return _FakeHttpResp(
+            [
+                b'data: {"choices":[{"delta":{"content":"Hello "}}]}\n',
+                b'data: {"choices":[{"delta":{"content":"local!"}}]}\n',
+                b"data: [DONE]\n",
+            ]
+        )
+
+    local_client = LocalLLMClient(
+        api_base="http://127.0.0.1:1234/v1",
+        model="",
+        urlopen_fn=_fake_urlopen,
+    )
+    out = "".join(local_client.stream_prompt("hi", attachments=[img_path]))
+    assert out == "Hello local!"
+    assert seen_urls == [
+        "http://127.0.0.1:1234/v1/models",
+        "http://127.0.0.1:1234/v1/chat/completions",
+    ]
+    assert seen_bodies[0]["model"] == "qwen/qwen3-14b"
+
+    # Cancellation during in-flight SSE stream aborts cleanly without error
+    received: list[str] = []
+    for chunk in local_client.stream_prompt("hi again"):
+        received.append(chunk)
+        assert local_client.cancel() is True
+    assert received == ["Hello "]
+    assert local_client.was_cancelled is True
+
+    # Unreachable LM Studio returns clear human-readable message
+    def _offline_urlopen(_req: Any, timeout: float = 5.0) -> Any:
+        del timeout
+        raise urllib.error.URLError("Connection refused")
+
+    offline_client = LocalLLMClient(
+        api_base="http://127.0.0.1:1234/v1",
+        model="",
+        urlopen_fn=_offline_urlopen,
+    )
+    offline_out = "".join(offline_client.stream_prompt("hello"))
+    assert "LM Studio is not running" in offline_out
+
+
+def test_antigravity_client_cancel_pipe_close_no_traceback(tmp_path: Path) -> None:
+    """AntigravityClient.cancel() sets was_cancelled and exits cleanly on pipe close."""
+
+    class _AbortingStdout:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def readline(self) -> str:
+            self._calls += 1
+            if self._calls == 1:
+                return "first-line\n"
+            raise OSError("pipe closed during cancel")
+
+        def close(self) -> None:
+            pass
+
+    class _FakeProc:
+        pid = 55555
+
+        def __init__(self) -> None:
+            self.stdout = _AbortingStdout()
+            self.killed = False
+
+        def poll(self) -> int | None:
+            return 1 if self.killed else None
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return 1
+
+        def terminate(self) -> None:
+            self.killed = True
+
+        def kill(self) -> None:
+            self.killed = True
+
+    proc = _FakeProc()
+    client = AntigravityClient(
+        which_fn=lambda name: "C:/bin/agy.exe" if name == "agy" else None,
+        popen_fn=lambda _argv, **_kw: proc,
+        kill_tree_fn=lambda p: (p.kill(), [p.pid])[1],
+        dry_run=False,
+    )
+    chunks: list[str] = []
+    for chunk in client.stream_prompt("long task", workspace_dir=tmp_path):
+        chunks.append(chunk)
+        client.cancel()
+    assert chunks == ["first-line\n"]
+    assert proc.killed is True
+    assert client.was_cancelled is True
+
+
+def test_headless_pill_local_toggle_prefixes_and_emergency_stop(tmp_path: Path) -> None:
+    """PillWindow supports Local toggle, /local & /agy prefixes, and Esc -> Stopped (X.Xs)."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+    from PySide6.QtWidgets import QApplication
+
+    from agy_voice_pilot.pill_ui import PillWindow
+
+    app = QApplication.instance() or QApplication([])
+    cfg = load_config(
+        project_root=tmp_path,
+        example_path=tmp_path / "none.json",
+        local_path=tmp_path / "none_local.json",
+        env={"AGY_VOICE_TEMP_DIR": str(tmp_path / "temp")},
+        create_dirs=True,
+    )
+
+    gate = threading.Event()
+    started = threading.Event()
+
+    class _ControlledLocalClient(LocalLLMClient):
+        def stream_prompt(
+            self,
+            prompt: str,
+            *,
+            attachments: Any = (),
+            workspace_dir: Path | None = None,
+            computer_use: bool = False,
+            cancel_event: threading.Event | None = None,
+        ) -> Any:
+            del attachments, workspace_dir, computer_use
+            if prompt == "hang":
+                started.set()
+                yield "partial..."
+                gate.wait(timeout=3.0)
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                yield "never"
+                return
+            yield f"[LOCAL-MOCK] {prompt}"
+
+        def cancel(self) -> bool:
+            gate.set()
+            return super().cancel()
+
+    local_client = _ControlledLocalClient(api_base="http://127.0.0.1:1234/v1", model="mock-local")
+    pill = PillWindow(
+        config=cfg,
+        client=AntigravityClient(dry_run=True),
+        local_client=local_client,
+        stt=WhisperSTTEngine(cfg),
+        tts=TTSEngine(cfg),
+        recorder=AudioRecorder(),
+        launcher=FastAppLauncher(search_dirs=[tmp_path], launch_fn=lambda _t: None),
+    )
+    try:
+        # Local toggle syncs pill button + tray action
+        pill.toggle_backend()
+        assert pill.is_local_backend is True
+        assert pill.local_button.isChecked() is True
+        assert pill.local_action.isChecked() is True
+
+        # With Local active, plain prompt routes to LocalLLMClient
+        pill.prompt_input.setText("hello local")
+        assert pill.submit_prompt() is True
+        assert pill.status_label.text().startswith("Working (Local)...")
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if not pill._is_streaming and "[LOCAL-MOCK]" in pill.response_text.toPlainText():
+                break
+            time.sleep(0.02)
+        assert pill.response_text.toPlainText() == "[LOCAL-MOCK] hello local"
+
+        # /agy one-off prefix routes to Antigravity even while Local toggle is ON
+        pill.prompt_input.setText("/agy check repo")
+        assert pill.submit_prompt() is True
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if (
+                not pill._is_streaming
+                and "[DRY-RUN Antigravity" in pill.response_text.toPlainText()
+            ):
+                break
+            time.sleep(0.02)
+        assert "[DRY-RUN Antigravity" in pill.response_text.toPlainText()
+        assert "check repo" in pill.response_text.toPlainText()
+
+        # Switch back to Antigravity default; /local prefix routes one-off to LocalLLMClient
+        pill.toggle_backend()
+        assert pill.is_local_backend is False
+        pill.prompt_input.setText("/local summarize offline")
+        assert pill.submit_prompt() is True
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if not pill._is_streaming and "[LOCAL-MOCK]" in pill.response_text.toPlainText():
+                break
+            time.sleep(0.02)
+        assert pill.response_text.toPlainText() == "[LOCAL-MOCK] summarize offline"
+
+        # Emergency Stop via Esc while running displays "Stopped (<X.Xs>)"
+        gate.clear()
+        started.clear()
+        pill.prompt_input.setText("/local hang")
+        assert pill.submit_prompt() is True
+        assert started.wait(timeout=2.0) is True
+        app.processEvents()
+        assert pill.stop_button.isVisibleTo(pill) is True
+
+        pill._handle_escape()
+        app.processEvents()
+        status = pill.status_label.text()
+        assert status.startswith("Stopped (") and status.endswith("s)")
+        assert pill.stop_button.isVisibleTo(pill) is False
+    finally:
+        gate.set()
+        pill.shutdown()
+        app.processEvents()
+
+
+def test_local_llm_client_non_streaming_json_fallback() -> None:
+    """LocalLLMClient cleanly parses non-streaming JSON responses as fallback."""
+    body = json.dumps({"choices": [{"message": {"content": "fallback ok"}}]}).encode("utf-8")
+
+    def _json_urlopen(_req: Any, timeout: float = 10.0) -> Any:
+        del timeout
+        return io.BytesIO(body)
+
+    client = LocalLLMClient(
+        api_base="http://127.0.0.1:1234/v1",
+        model="local-test",
+        urlopen_fn=_json_urlopen,
+    )
+    assert "".join(client.stream_prompt("ping")) == "fallback ok"

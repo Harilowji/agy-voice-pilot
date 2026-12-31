@@ -72,6 +72,9 @@ class AppConfig:
     toggle_hotkey: str = "alt+space"
     ptt_hotkey: str = "f9"
     default_computer_use: bool = False
+    default_backend: str = "antigravity"
+    local_api_base: str = "http://127.0.0.1:1234/v1"
+    local_model: str = ""
 
     @property
     def active_voice(self) -> str:
@@ -240,6 +243,31 @@ def load_config(
     else:
         default_computer_use = False
 
+    raw_backend = (
+        str(
+            env_map.get("AGY_VOICE_DEFAULT_BACKEND")
+            or merged.get("default_backend")
+            or "antigravity"
+        )
+        .strip()
+        .lower()
+    )
+    default_backend = "local" if raw_backend == "local" else "antigravity"
+
+    local_api_base = (
+        str(
+            env_map.get("AGY_VOICE_LOCAL_API_BASE")
+            or merged.get("local_api_base")
+            or "http://127.0.0.1:1234/v1"
+        )
+        .strip()
+        .rstrip("/")
+    )
+
+    local_model = str(
+        env_map.get("AGY_VOICE_LOCAL_MODEL") or merged.get("local_model") or ""
+    ).strip()
+
     cfg = AppConfig(
         project_root=root,
         workspace_dir=workspace_dir,
@@ -252,6 +280,9 @@ def load_config(
         toggle_hotkey=toggle_hotkey,
         ptt_hotkey=ptt_hotkey,
         default_computer_use=default_computer_use,
+        default_backend=default_backend,
+        local_api_base=local_api_base,
+        local_model=local_model,
     )
     if create_dirs:
         cfg.ensure_directories()

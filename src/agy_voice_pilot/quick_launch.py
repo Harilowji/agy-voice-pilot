@@ -17,7 +17,8 @@ _TRIG = re.compile(
 _TAIL = re.compile(r"\s+(?:cho\s+tôi|giúp\s+tôi|lên|đi|giùm)$", re.I)
 _CODE = set("viết code tạo sửa debug script python html hướng cách write create fix".split())
 _MULTI = re.compile(
-    r"(?:[,;]|->|\b(?:và|rồi|sau\s+đó|gõ|nhắn|tìm|bấm|click|and|then|type|search|how\s+to)\b)", re.I
+    r"(?:[,;?？]|->|\b(?:và|rồi|sau\s+đó|là\s+gì|gõ|nhắn|tìm|bấm|click|and|then|type|search|how\s+to)\b)",
+    re.I,
 )
 _SPEC = "notepad|Notepad|notepad.exe,calc|Calculator|calc.exe,calculator|Calculator|calc.exe,cmd|Command Prompt|cmd.exe,powershell|PowerShell|powershell.exe,explorer|File Explorer|explorer.exe,mspaint|Paint|mspaint.exe,paint|Paint|mspaint.exe,taskmgr|Task Manager|taskmgr.exe,settings|Settings|ms-settings:"
 _BUILTINS = {k: (n, t) for k, n, t in (p.split("|") for p in _SPEC.split(","))}
