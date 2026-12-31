@@ -62,8 +62,10 @@ from PySide6.QtWidgets import (
 from .antigravity_client import AntigravityClient, LocalLLMClient, resolve_backend_prompt
 from .config import AppConfig
 from .local_commands import LocalCommandRouter
+from .overlay_ui import ScreenOverlay
 from .quick_launch import FastAppLauncher
 from .stt_tts import AudioRecorder, TTSEngine, WhisperSTTEngine
+from .ui_inspector import get_foreground_hwnd
 
 logger = logging.getLogger(__name__)
 
@@ -585,6 +587,8 @@ class PillWindow(QWidget):
         launcher: FastAppLauncher | None = None,
         local_client: LocalLLMClient | None = None,
         command_router: LocalCommandRouter | None = None,
+        overlay: ScreenOverlay | None = None,
+        get_foreground_hwnd_fn: Callable[[], int] | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -604,10 +608,17 @@ class PillWindow(QWidget):
             input_device=config.stt.input_device,
         )
         self.launcher = launcher if launcher is not None else FastAppLauncher()
+        self._get_foreground_hwnd = get_foreground_hwnd_fn or get_foreground_hwnd
+        self._last_target_hwnd = 0
+        self.overlay = overlay if overlay is not None else ScreenOverlay()
         self.command_router = (
             command_router
             if command_router is not None
-            else LocalCommandRouter(launcher=self.launcher)
+            else LocalCommandRouter(
+                launcher=self.launcher,
+                overlay=self.overlay,
+                get_target_hwnd_fn=lambda: self._last_target_hwnd,
+            )
         )
         self._on_quit = on_quit
 
@@ -868,7 +879,32 @@ class PillWindow(QWidget):
         y = geo.y() + int(geo.height() * 0.20)
         self.move(x, y)
 
+    @property
+    def last_target_hwnd(self) -> int:
+        return self._last_target_hwnd
+
+    def _capture_target_hwnd(self) -> None:
+        fg = int(self._get_foreground_hwnd() or 0)
+        if not fg:
+            return
+        try:
+            own_hwnd = int(self.winId())
+        except Exception:
+            own_hwnd = 0
+        try:
+            overlay_hwnd = int(self.overlay.winId()) if self.overlay is not None else 0
+        except Exception:
+            overlay_hwnd = 0
+        if fg not in {own_hwnd, overlay_hwnd}:
+            self._last_target_hwnd = fg
+
+    def changeEvent(self, event: QEvent) -> None:
+        if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow():
+            self._capture_target_hwnd()
+        super().changeEvent(event)
+
     def show_and_focus(self) -> None:
+        self._capture_target_hwnd()
         self.adjustSize()
         if not self._user_moved:
             self._center_on_screen()
@@ -1236,8 +1272,14 @@ class PillWindow(QWidget):
             self.status_label.setText("Stopped")
 
     def _handle_escape(self) -> None:
+        overlay_active = self.overlay is not None and self.overlay.is_active
         if self.recorder.is_recording or self._is_streaming or self.tts.is_speaking:
             self.cancel_active()
+            if overlay_active:
+                self.overlay.clear()
+            return
+        if overlay_active:
+            self.overlay.clear()
             return
         self.hide_pill()
 
@@ -1365,6 +1407,12 @@ class PillWindow(QWidget):
 
     def shutdown(self) -> None:
         self.cancel_active()
+        if self.overlay is not None:
+            try:
+                self.overlay.clear()
+                self.overlay.close()
+            except Exception:
+                pass
         try:
             self.tray_icon.hide()
         except Exception:

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agy-voice-pilot"
-version = "2.1.0"
+version = "2.2.0"
 description = "Ultra-minimal Copilot/Spotlight-style floating PySide6 pill for Antigravity + /computer-use with local Whisper voice dictation and interruptible TTS."
 readme = "README.md"
 license = { text = "MIT" }
@@ -34,6 +34,7 @@ dependencies = [
     "psutil>=6.0.0",
     "pynput>=1.7.7",
     "sounddevice>=0.5.0",
+    "uiautomation>=2.0.29",
 ]
 
 [project.optional-dependencies]

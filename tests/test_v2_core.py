@@ -969,3 +969,264 @@ def test_local_llm_client_non_streaming_json_fallback() -> None:
         urlopen_fn=_json_urlopen,
     )
     assert "".join(client.stream_prompt("ping")) == "fallback ok"
+
+
+def test_ui_inspector_bfs_dedupe_fuzzy_and_click() -> None:
+    """inspect_window filters/dedupes/sorts UIA tree; fuzzy match handles VN accents; click_element works."""
+    from types import SimpleNamespace
+
+    from agy_voice_pilot.ui_inspector import (
+        UIElement,
+        click_element,
+        find_element_by_name,
+        inspect_window,
+        normalize_text,
+    )
+
+    class _FakeCtrl:
+        def __init__(
+            self,
+            ctrl_type: str,
+            name: str,
+            rect: tuple[int, int, int, int],
+            *,
+            enabled: bool = True,
+            offscreen: bool = False,
+            children: list[_FakeCtrl] | None = None,
+        ) -> None:
+            self.ControlTypeName = ctrl_type
+            self.Name = name
+            self.IsEnabled = enabled
+            self.IsOffscreen = offscreen
+            self.BoundingRectangle = SimpleNamespace(
+                left=rect[0], top=rect[1], right=rect[2], bottom=rect[3]
+            )
+            self._children = children or []
+
+        def GetChildren(self) -> list[_FakeCtrl]:
+            return list(self._children)
+
+    root = _FakeCtrl(
+        "WindowControl",
+        "App",
+        (0, 0, 2560, 1440),
+        children=[
+            _FakeCtrl("ButtonControl", "Đăng nhập", (400, 300, 520, 340)),
+            _FakeCtrl("ButtonControl", "DuplicateNear", (402, 302, 522, 342)),  # center < 12px
+            _FakeCtrl("ButtonControl", "Cài đặt", (100, 80, 200, 120)),
+            _FakeCtrl("EditControl", "Search", (220, 80, 420, 120)),
+            _FakeCtrl("ButtonControl", "DisabledBtn", (50, 200, 150, 240), enabled=False),
+            _FakeCtrl("ButtonControl", "OffscreenBtn", (50, 260, 150, 300), offscreen=True),
+            _FakeCtrl("ButtonControl", "ZeroArea", (50, 320, 50, 320)),
+            _FakeCtrl("ButtonControl", "OutOfBounds", (3000, 100, 3100, 140)),
+            _FakeCtrl("TextControl", "NonInteractiveLabel", (10, 10, 100, 40)),
+        ],
+    )
+
+    elements = inspect_window(
+        12345,
+        max_items=60,
+        max_depth=5,
+        timeout_ms=350,
+        control_from_handle_fn=lambda _h: root,
+        virtual_bounds=(0, 0, 2560, 1440),
+    )
+    assert [el.index for el in elements] == [1, 2, 3]
+    assert [el.name for el in elements] == ["Cài đặt", "Search", "Đăng nhập"]
+    assert elements[0].width == 100 and elements[0].height == 40
+    assert elements[0].center == (150, 100)
+
+    # Accent-insensitive Vietnamese & fuzzy matching
+    assert normalize_text("Đăng nhập — Cài đặt") == "dang nhap — cai dat"
+    assert find_element_by_name(elements, "cai dat") == elements[0]
+    assert find_element_by_name(elements, "dang nhap") == elements[2]
+    assert find_element_by_name(elements, "sear") == elements[1]
+    assert find_element_by_name(elements, "serch") == elements[1]  # SequenceMatcher >= 0.6
+    assert find_element_by_name(elements, "zzzzzz") is None
+
+    # DPI-safe click helper invokes set_cursor at center + send_mouse
+    moved: list[tuple[int, int]] = []
+    clicks: list[tuple[str, bool]] = []
+    target = UIElement(1, "Save", "ButtonControl", 100, 200, 200, 240)
+    click_element(
+        target,
+        button="right",
+        double=True,
+        set_cursor_fn=lambda x, y: moved.append((x, y)),
+        send_mouse_fn=lambda btn, dbl: clicks.append((btn, dbl)),
+    )
+    assert moved == [(150, 220)]
+    assert clicks == [("right", True)]
+
+
+def test_overlay_dpi_mapping_and_headless_widget() -> None:
+    """overlay_ui maps 2K 150% and mixed-DPI dual-monitor coords accurately and renders offscreen."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+
+    from agy_voice_pilot.overlay_ui import (
+        ScreenMapping,
+        ScreenOverlay,
+        physical_rect_to_logical,
+        physical_to_logical,
+    )
+    from agy_voice_pilot.ui_inspector import UIElement
+
+    # Monitor 1: 1920x1080 @ 100% (0..1920); Monitor 2: 2K 2560x1440 @ 150% (phys 1920..4480)
+    screens = [
+        ScreenMapping(0.0, 0.0, 1920.0, 1080.0, 0.0, 0.0, 1.0),
+        ScreenMapping(1920.0, 0.0, 4480.0, 1440.0, 1920.0, 0.0, 1.5),
+    ]
+    assert physical_to_logical(960, 540, screens) == (960.0, 540.0)
+    lx, ly = physical_to_logical(1920 + 300, 150, screens)
+    assert lx == pytest.approx(2120.0)
+    assert ly == pytest.approx(100.0)
+
+    rx, ry, rw, rh = physical_rect_to_logical(1920 + 150, 300, 1920 + 450, 450, screens)
+    assert (rx, ry, rw, rh) == pytest.approx((2020.0, 200.0, 200.0, 100.0))
+
+    # Headless ScreenOverlay widget flags and modes
+    app = QApplication.instance() or QApplication([])
+    ov = ScreenOverlay()
+    try:
+        assert bool(ov.windowFlags() & Qt.WindowType.WindowTransparentForInput)
+        assert bool(ov.windowFlags() & Qt.WindowType.FramelessWindowHint)
+        assert ov.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+
+        els = [UIElement(1, "OK", "ButtonControl", 100, 100, 180, 140)]
+        ov.show_numbers(els)
+        app.processEvents()
+        assert ov.mode == "numbers"
+        assert ov.is_active is True
+
+        ov.show_highlight(els[0], duration_ms=4000)
+        app.processEvents()
+        assert ov.mode == "highlight"
+        assert ov.is_active is True
+
+        ov.clear()
+        app.processEvents()
+        assert ov.mode == ""
+        assert ov.is_active is False
+    finally:
+        ov.clear()
+        ov.close()
+        app.processEvents()
+
+
+def test_local_command_router_uia_and_pill_escape(tmp_path: Path) -> None:
+    """UIA VN/EN commands route locally with 0 tokens, respect exclusions, and clear overlay on Esc."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+    from PySide6.QtWidgets import QApplication
+
+    from agy_voice_pilot.pill_ui import PillWindow
+    from agy_voice_pilot.ui_inspector import UIElement
+
+    sample_els = [
+        UIElement(1, "Lưu", "ButtonControl", 10, 10, 90, 40),
+        UIElement(2, "Settings", "ButtonControl", 120, 10, 220, 40),
+    ]
+
+    class _FakeOverlay:
+        def __init__(self) -> None:
+            self.shown_numbers: list[UIElement] = []
+            self.highlighted: list[tuple[UIElement, int]] = []
+            self.clears = 0
+            self.is_active = False
+
+        def show_numbers(self, els: list[UIElement]) -> None:
+            self.shown_numbers = list(els)
+            self.is_active = True
+
+        def show_highlight(self, el: UIElement, duration_ms: int = 4000) -> None:
+            self.highlighted.append((el, duration_ms))
+            self.is_active = True
+
+        def clear(self) -> None:
+            self.clears += 1
+            self.is_active = False
+
+        def close(self) -> None:
+            self.is_active = False
+
+    fake_ov = _FakeOverlay()
+    clicked_calls: list[tuple[int, str, bool]] = []
+
+    router = LocalCommandRouter(
+        launcher=FastAppLauncher(search_dirs=[tmp_path], launch_fn=lambda _t: None),
+        inspect_fn=lambda _hwnd: sample_els,
+        click_fn=lambda el, button="left", double=False: clicked_calls.append(
+            (el.index, button, double)
+        ),
+        overlay=fake_ov,
+        get_target_hwnd_fn=lambda: 9999,
+    )
+
+    # show numbers / hiện số / đánh số
+    for cmd in ["show numbers", "hiện số", "đánh số"]:
+        res = router.try_execute(cmd)
+        assert res is not None and res.kind == "uia_numbers"
+        assert "Showing 2 numbered controls" in res.message
+    assert len(fake_ov.shown_numbers) == 2
+
+    # click / bấm / double click / right click
+    r1 = router.try_execute("bấm 2")
+    r2 = router.try_execute("nhấp đúp 1")
+    r3 = router.try_execute("chuột phải 2")
+    assert r1 is not None and r1.message.startswith("Clicked #2 (Settings)")
+    assert r2 is not None and r2.message.startswith("Double-clicked #1 (Lưu)")
+    assert r3 is not None and r3.message.startswith("Right-clicked #2 (Settings)")
+    assert clicked_calls == [(2, "left", False), (1, "left", True), (2, "right", False)]
+
+    # hide numbers / ẩn số / tắt số
+    for cmd in ["hide numbers", "ẩn số", "tắt số"]:
+        res = router.try_execute(cmd)
+        assert res is not None and res.kind == "uia_hide"
+    assert fake_ov.is_active is False
+
+    # highlight / chỉ / tìm nút without clicking
+    prev_clicks = len(clicked_calls)
+    r_hl1 = router.try_execute("chỉ luu")
+    r_hl2 = router.try_execute("tìm nút settings")
+    assert r_hl1 is not None and r_hl1.kind == "uia_highlight" and "Lưu" in r_hl1.message
+    assert r_hl2 is not None and r_hl2.kind == "uia_highlight" and "Settings" in r_hl2.message
+    assert len(clicked_calls) == prev_clicks
+    assert len(fake_ov.highlighted) == 2 and fake_ov.highlighted[0][1] == 4000
+
+    # Strict exclusion guard still lets multi-step / questions pass through to AI
+    for excluded in ["show numbers rồi bấm 1", "highlight save?", "click 2 and then type"]:
+        assert router.try_execute(excluded) is None
+
+    # PillWindow captures target HWND before show_and_focus and clears active overlay on Esc
+    app = QApplication.instance() or QApplication([])
+    cfg = load_config(
+        project_root=tmp_path,
+        example_path=tmp_path / "none.json",
+        local_path=tmp_path / "none_local.json",
+        env={"AGY_VOICE_TEMP_DIR": str(tmp_path / "temp")},
+        create_dirs=True,
+    )
+    pill = PillWindow(
+        config=cfg,
+        client=AntigravityClient(dry_run=True),
+        stt=WhisperSTTEngine(cfg),
+        tts=TTSEngine(cfg),
+        recorder=AudioRecorder(),
+        launcher=FastAppLauncher(search_dirs=[tmp_path], launch_fn=lambda _t: None),
+        overlay=fake_ov,  # type: ignore[arg-type]
+        command_router=router,
+        get_foreground_hwnd_fn=lambda: 77777,
+    )
+    try:
+        pill.show_and_focus()
+        assert pill.last_target_hwnd == 77777
+        fake_ov.show_numbers(sample_els)
+        assert fake_ov.is_active is True
+        pill._handle_escape()
+        assert fake_ov.is_active is False
+    finally:
+        pill.shutdown()
+        app.processEvents()

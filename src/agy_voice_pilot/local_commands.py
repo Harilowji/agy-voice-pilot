@@ -14,6 +14,13 @@ from pathlib import Path
 from typing import Any
 
 from .quick_launch import FastAppLauncher
+from .ui_inspector import (
+    UIElement,
+    click_element,
+    find_element_by_name,
+    get_foreground_hwnd,
+    inspect_window,
+)
 
 # Win32 SendInput constants
 _INPUT_MOUSE = 0
@@ -144,6 +151,30 @@ _SCROLL_RE = re.compile(
 )
 _HOTKEY_RE = re.compile(
     r"^(?:press|bấm|nhấn)\s+([a-z0-9_+ -]+)$",
+    re.IGNORECASE,
+)
+_SHOW_NUMBERS_RE = re.compile(
+    r"^(?:show\s+numbers?|hiện\s+số|đánh\s+số)$",
+    re.IGNORECASE,
+)
+_HIDE_NUMBERS_RE = re.compile(
+    r"^(?:hide\s+numbers?|ẩn\s+số|tắt\s+số)$",
+    re.IGNORECASE,
+)
+_DOUBLE_CLICK_NUM_RE = re.compile(
+    r"^(?:double\s+click|nhấp\s+đúp)\s+#?(\d+)$",
+    re.IGNORECASE,
+)
+_RIGHT_CLICK_NUM_RE = re.compile(
+    r"^(?:right\s+click|chuột\s+phải)\s+#?(\d+)$",
+    re.IGNORECASE,
+)
+_CLICK_NUM_RE = re.compile(
+    r"^(?:click|bấm|nhấp)\s+#?(\d+)$",
+    re.IGNORECASE,
+)
+_HIGHLIGHT_RE = re.compile(
+    r"^(?:highlight|chỉ|tìm\s+nút)\s+(.+)$",
     re.IGNORECASE,
 )
 
@@ -357,6 +388,10 @@ class LocalCommandRouter:
         scroll_fn: Callable[[str, int], Any] | None = None,
         hotkey_fn: Callable[[list[int]], Any] | None = None,
         screenshot_fn: Callable[[Path], Path] | None = None,
+        inspect_fn: Callable[[int], list[UIElement]] | None = None,
+        click_fn: Callable[..., Any] | None = None,
+        overlay: Any | None = None,
+        get_target_hwnd_fn: Callable[[], int] | None = None,
     ) -> None:
         self.launcher = launcher if launcher is not None else FastAppLauncher()
         self._home_dir = home_dir or Path.home()
@@ -365,6 +400,55 @@ class LocalCommandRouter:
         self._scroll = scroll_fn or _win32_scroll
         self._send_hotkey = hotkey_fn or _win32_send_hotkey
         self._take_screenshot = screenshot_fn or _default_take_screenshot
+        self._inspect = inspect_fn or inspect_window
+        self._click_element = click_fn or click_element
+        self._overlay = overlay
+        self._get_target_hwnd = get_target_hwnd_fn or get_foreground_hwnd
+        self._cached_elements: list[UIElement] = []
+
+    @property
+    def cached_elements(self) -> list[UIElement]:
+        return list(self._cached_elements)
+
+    def _clear_overlay(self) -> None:
+        if self._overlay is not None and callable(getattr(self._overlay, "clear", None)):
+            self._overlay.clear()
+
+    def _click_numbered(
+        self,
+        index: int,
+        *,
+        button: str = "left",
+        double: bool = False,
+        before_input: Callable[[], None] | None = None,
+    ) -> LocalCommandResult:
+        self._clear_overlay()
+        target = next((el for el in self._cached_elements if el.index == index), None)
+        if target is None:
+            return LocalCommandResult(
+                kind="uia_click",
+                message=f"No numbered control #{index}. Say 'show numbers' first.",
+                elapsed_ms=0.0,
+            )
+        if before_input is not None:
+            before_input()
+        t0 = time.perf_counter()
+        self._click_element(target, button=button, double=double)
+        ms = (time.perf_counter() - t0) * 1000.0
+        label = target.name or target.control_type
+        if double:
+            verb = "Double-clicked"
+        elif button == "right":
+            verb = "Right-clicked"
+        else:
+            verb = "Clicked"
+        return LocalCommandResult(
+            kind="uia_click",
+            message=f"{verb} #{target.index} ({label}) ({ms:.0f}ms)",
+            elapsed_ms=ms,
+            hide_before=True,
+            keep_hidden_after=True,
+        )
 
     def _resolve_folder(self, folder_name: str) -> Path:
         primary = self._home_dir / folder_name
@@ -389,6 +473,93 @@ class LocalCommandRouter:
         raw = " ".join((prompt or "").strip().split())
         if is_excluded_from_local(raw):
             return None
+
+        # 0. UI Automation screen numbering & highlight (0 tokens, VN + EN)
+        if _SHOW_NUMBERS_RE.match(raw):
+            hwnd = int(self._get_target_hwnd() or 0)
+            if not hwnd:
+                return LocalCommandResult(
+                    kind="uia_numbers",
+                    message="No target window detected for UI numbering.",
+                    elapsed_ms=0.0,
+                )
+            t0 = time.perf_counter()
+            elements = list(self._inspect(hwnd))
+            ms = (time.perf_counter() - t0) * 1000.0
+            self._cached_elements = elements
+            if elements:
+                if self._overlay is not None and callable(
+                    getattr(self._overlay, "show_numbers", None)
+                ):
+                    self._overlay.show_numbers(elements)
+                msg = f"Showing {len(elements)} numbered controls ({ms:.0f}ms)"
+            else:
+                self._clear_overlay()
+                msg = f"No interactive controls found ({ms:.0f}ms)"
+            return LocalCommandResult(kind="uia_numbers", message=msg, elapsed_ms=ms)
+
+        if _HIDE_NUMBERS_RE.match(raw):
+            t0 = time.perf_counter()
+            self._clear_overlay()
+            ms = (time.perf_counter() - t0) * 1000.0
+            return LocalCommandResult(
+                kind="uia_hide",
+                message=f"Hidden numbers ({ms:.0f}ms)",
+                elapsed_ms=ms,
+            )
+
+        dbl_match = _DOUBLE_CLICK_NUM_RE.match(raw)
+        if dbl_match:
+            return self._click_numbered(
+                int(dbl_match.group(1)),
+                button="left",
+                double=True,
+                before_input=before_input,
+            )
+
+        rclick_match = _RIGHT_CLICK_NUM_RE.match(raw)
+        if rclick_match:
+            return self._click_numbered(
+                int(rclick_match.group(1)),
+                button="right",
+                double=False,
+                before_input=before_input,
+            )
+
+        click_match = _CLICK_NUM_RE.match(raw)
+        if click_match:
+            return self._click_numbered(
+                int(click_match.group(1)),
+                button="left",
+                double=False,
+                before_input=before_input,
+            )
+
+        hl_match = _HIGHLIGHT_RE.match(raw)
+        if hl_match:
+            query = hl_match.group(1).strip()
+            hwnd = int(self._get_target_hwnd() or 0)
+            t0 = time.perf_counter()
+            elements = list(self._inspect(hwnd)) if hwnd else list(self._cached_elements)
+            if elements:
+                self._cached_elements = elements
+            found = find_element_by_name(elements, query)
+            ms = (time.perf_counter() - t0) * 1000.0
+            if found is None:
+                return LocalCommandResult(
+                    kind="uia_highlight",
+                    message=f"No control matching '{query}' ({ms:.0f}ms)",
+                    elapsed_ms=ms,
+                )
+            if self._overlay is not None and callable(
+                getattr(self._overlay, "show_highlight", None)
+            ):
+                self._overlay.show_highlight(found, duration_ms=4000)
+            return LocalCommandResult(
+                kind="uia_highlight",
+                message=f"Highlighted #{found.index} ({found.name or found.control_type}) ({ms:.0f}ms)",
+                elapsed_ms=ms,
+            )
 
         # 1. Screenshot
         if _SCREENSHOT_RE.match(raw):
